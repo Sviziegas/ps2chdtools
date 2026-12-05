@@ -1,0 +1,3152 @@
+package com.example.ps2chdtool;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.DialogInterface;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.hardware.usb.UsbConstants;
+import android.hardware.usb.UsbDevice;
+import android.hardware.usb.UsbInterface;
+import android.hardware.usb.UsbManager;
+import android.database.Cursor;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.ParcelFileDescriptor;
+import android.os.PowerManager;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
+import android.view.Gravity;
+import android.view.MenuItem;
+import android.view.View;
+import android.widget.Button;
+import android.widget.CheckBox;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.PopupMenu;
+import android.widget.ProgressBar;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
+import android.widget.ScrollView;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.FileReader;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.Date;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+
+public class MainActivity extends Activity {
+
+    private static final int REQ_OPEN_ISO = 1;
+    private static final int REQ_PICK_OUTPUT = 2;
+    private static final int REQ_OPEN_CHD = 3;
+    private static final String ACTION_USB_PERMISSION =
+            "com.example.ps2chdtool.USB_PERMISSION";
+
+    private static final int MODE_EMULATOR = 0;
+    private static final int MODE_OPL = 1;
+    private static final int MODE_EXTRACT = 2;
+
+    private static final int COLOR_BG = Color.parseColor("#F5F7FB");
+    private static final int COLOR_SURFACE = Color.WHITE;
+    private static final int COLOR_SURFACE_ALT = Color.parseColor("#F0F4FA");
+    private static final int COLOR_PRIMARY = Color.parseColor("#2563EB");
+    private static final int COLOR_PRIMARY_DARK = Color.parseColor("#1D4ED8");
+    private static final int COLOR_TEXT = Color.parseColor("#1F2937");
+    private static final int COLOR_MUTED = Color.parseColor("#6B7280");
+    private static final int COLOR_BORDER = Color.parseColor("#DDE3EE");
+    private static final int COLOR_DANGER = Color.parseColor("#DC2626");
+    private static final int COLOR_DANGER_BG = Color.parseColor("#FEF2F2");
+    private static final int COLOR_SUCCESS = Color.parseColor("#059669");
+
+    private StringBuffer logText;
+    private SimpleDateFormat timeFormat;    private TextView convertStatusView;
+    private TextView convertStatusTitleView;
+    private Button cancelButton;
+    private CheckBox autoDeleteBox;
+    private volatile boolean autoDeleteSource = false;
+    private Button primaryButton;
+    private Button emuTab;
+    private Button oplTab;
+    private Button extractTab;
+    private TextView destView;
+    private TextView destDetailView;
+    private TextView changeDestView;
+    private TextView hintView;
+    private RadioGroup chdMediaGroup;
+    private RadioGroup oplMediaGroup;
+    private CheckBox verifyBox;
+    private LinearLayout emuOptionsPanel;
+    private LinearLayout oplOptionsPanel;
+    private ProgressBar progressBar;
+    private TextView progressText;
+    private TextView phaseView;
+    private LinearLayout progressRow;
+    private TextView advancedToggle;
+    private LinearLayout advancedPanel;
+    private TextView menuButton;
+    private LinearLayout statusCard;
+    private LinearLayout destCard;
+    private LinearLayout tabRow;
+    private int mode = MODE_EMULATOR;
+    private int chdMediaType = 0; // 0 otomatis, 1 CD, 2 DVD (khusus Emulator / chdman)
+    private int oplMediaType = 0; // 0 otomatis, 1 CD, 2 DVD (khusus PS2 / OPL)
+    private boolean verifyChd = false;
+    private int compressionPreset = ChdConverter.COMPRESS_FAST;
+    private boolean oplRename = true;
+    private boolean oplSplit = false;
+    private boolean advancedOpen = false;
+    private volatile boolean cancelRequested = false;
+    private volatile Process activeProcess = null;
+    private volatile int progressBase = 0;
+    private volatile int progressSpan = 100;
+    private volatile int lastProgress = 0;
+    private volatile int batchBase = 0;
+    private volatile int batchSpan = 100;
+    private volatile boolean batchMode = false;
+    private Runnable pendingProgressHide;
+    private PowerManager.WakeLock conversionWakeLock;
+
+    private UsbManager usbManager;
+    private volatile UsbScsi currentScsi;
+    private UsbDevice pendingPermissionDevice;
+    private boolean usbAnalyzePending = false;
+
+    private File crashFile;
+    private Settings settings;
+    private File logFile;
+    private FileOutputStream logStream;
+    private static final long MAX_LOG_FILE_BYTES = 2L * 1024L * 1024L;
+    private Uri pendingIsoUri;
+    private List<Uri> pendingSelected;
+    private boolean pickIsoAfterFolder;
+    private Uri pendingChdUri;
+
+    private final BroadcastReceiver usbPermissionReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String action = intent == null ? null : intent.getAction();
+            log("Broadcast diterima: " + action);
+            if (ACTION_USB_PERMISSION.equals(action)) {
+                handleUsbPermissionResult(intent);
+                return;
+            }
+
+            UsbDevice device = intent == null ? null : (UsbDevice) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+            if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(action)) {
+                pendingPermissionDevice = null;
+                usbAnalyzePending = false;
+                closeCurrentScsi();
+                setStatusAsync("USB dilepas.");
+                styleStatusState("ready");
+                return;
+            }
+            if (UsbManager.ACTION_USB_DEVICE_ATTACHED.equals(action)) {
+                if (device != null) {
+                    log("USB terpasang: " + describeUsbDeviceShort(device));
+                    if (!isMassStorageDevice(device)) {
+                        log("Device bukan USB Mass Storage; diabaikan.");
+                        return;
+                    }
+                    if (isBusy()) {
+                        log("Proses lain sedang berjalan; izin USB diminta saat menu USB dibuka.");
+                        setStatusAsync("USB terpasang. Buka menu USB setelah proses selesai.");
+                    } else {
+                        requestUsbReadPermission(device);
+                    }
+                }
+            }
+        }
+    };
+
+    private void handleUsbPermissionResult(Intent intent) {
+        UsbDevice device = intent == null ? null
+                : (UsbDevice) intent.getParcelableExtra(UsbManager.EXTRA_DEVICE);
+        if (device == null) {
+            device = pendingPermissionDevice;
+            if (device != null) {
+                log("Fallback device dari permintaan izin: " + describeUsbDeviceShort(device));
+            }
+        }
+        if (device == null) {
+            device = findPermittedMassStorageDevice();
+            if (device != null) {
+                log("Fallback device mass-storage: " + describeUsbDeviceShort(device));
+            }
+        }
+        pendingPermissionDevice = null;
+
+        boolean grantedExtra = intent != null
+                && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false);
+        boolean hasPerm = device != null && usbManager != null && usbManager.hasPermission(device);
+        boolean granted = grantedExtra || hasPerm;
+        log("Izin USB grantedExtra=" + grantedExtra + ", hasPermission=" + hasPerm
+                + ", device=" + (device == null ? "null" : device.getDeviceName()));
+        if (!granted || device == null) {
+            usbAnalyzePending = false;
+            if (device != null && !hasPerm) {
+                log("Izin USB ditolak oleh user.");
+                setStatusAsync("Izin USB ditolak.");
+            } else {
+                log("Izin USB/device tidak valid; coba Cek & Analisis USB lagi.");
+                setStatusAsync("Izin USB belum terdeteksi. Coba lagi.");
+            }
+            styleStatusState("error");
+            return;
+        }
+        setStatusAsync("Izin USB diberikan. Membaca flashdisk...");
+        styleStatusState("ready");
+        if (usbAnalyzePending) {
+            usbAnalyzePending = false;
+            connectUsbAsync(device);
+        } else {
+            setStatusAsync("Izin USB diberikan. Buka Menu > Cek & Analisis USB.");
+        }
+    }
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+
+        settings = new Settings(this);
+        verifyChd = settings.getBool("verifyChd", false);
+        compressionPreset = settings.getInt("compressionPreset", ChdConverter.COMPRESS_FAST);
+        if (compressionPreset < ChdConverter.COMPRESS_FAST
+                || compressionPreset > ChdConverter.COMPRESS_SMALL) {
+            compressionPreset = ChdConverter.COMPRESS_FAST;
+        }
+        chdMediaType = Math.max(0, Math.min(2, settings.getInt("chdMediaType", 0)));
+        oplMediaType = Math.max(0, Math.min(2, settings.getInt("oplMediaType", 0)));
+        oplRename = settings.getBool("oplRename", true);
+        oplSplit = settings.getBool("oplSplit", false);
+        mode = Math.max(0, Math.min(2, settings.getInt("mode", MODE_EMULATOR)));
+        advancedOpen = settings.getBool("advancedOpen", false) && mode != MODE_EXTRACT;
+
+        timeFormat = new SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault());
+        logText = new StringBuffer();
+        logFile = new File(getFilesDir(), "ps2chdtool.log");
+        usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+
+        crashFile = new File(getFilesDir(), "crash.txt");
+        installCrashLogger();
+        cleanupStaleCache();
+
+        log("=== PS2 CHD Tool v1.34 ===");
+        String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
+                ? Build.SUPPORTED_ABIS[0] : "unknown";
+        log("Device: " + Build.MANUFACTURER + " " + Build.MODEL
+                + " | SDK=" + Build.VERSION.SDK_INT
+                + " | ABI=" + abi);
+        log("Alur: Emulator = ISO/CUE -> CHD. PS2/OPL = ISO -> CD/DVD. "
+                + "Ekstrak = CHD -> ISO/BIN+CUE.");
+        Uri existing = OutputFolder.get(this);
+        log(existing == null
+                ? "Folder output: otomatis (/sdcard/Download/PS2CHD)."
+                : "Folder output tersimpan: " + OutputFolder.describe(this, existing));
+
+        TextView title = new TextView(this);
+        title.setText("PS2 CHD Tool");
+        title.setTextSize(22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextColor(COLOR_TEXT);
+        TextView subtitle = mutedText("Konversi CHD • Salin OPL • Ekstrak");
+        subtitle.setPadding(0, dp(2), 0, 0);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.addView(title);
+        titleCol.addView(subtitle);
+
+        TextView overflow = secondaryButton("Menu", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { showOverflowMenu(v); }
+        });
+        menuButton = overflow;
+        overflow.setMinWidth(dp(72));
+        overflow.setPadding(dp(14), dp(8), dp(14), dp(8));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(titleCol, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        header.addView(overflow);
+
+        emuTab = tabButton("Emulator", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { setMode(MODE_EMULATOR); }
+        });
+        oplTab = tabButton("PS2 / OPL", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { setMode(MODE_OPL); }
+        });
+        extractTab = tabButton("Ekstrak", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) { setMode(MODE_EXTRACT); }
+        });
+
+        tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setBackground(makeCardBackground(COLOR_SURFACE_ALT, COLOR_BORDER, dp(14)));
+        int tabPad = dp(4);
+        tabRow.setPadding(tabPad, tabPad, tabPad, tabPad);
+        tabRow.addView(emuTab, tabParam());
+        tabRow.addView(oplTab, tabParam());
+        tabRow.addView(extractTab, tabParam());
+
+        convertStatusTitleView = new TextView(this);
+        convertStatusTitleView.setText("Status");
+        convertStatusTitleView.setTextSize(12);
+        convertStatusTitleView.setTypeface(Typeface.DEFAULT_BOLD);
+        convertStatusTitleView.setTextColor(COLOR_MUTED);
+        convertStatusView = new TextView(this);
+        convertStatusView.setText("Siap.");
+        convertStatusView.setTextSize(15);
+        convertStatusView.setTextColor(COLOR_TEXT);
+        convertStatusView.setPadding(0, dp(4), 0, 0);
+
+        progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressText = mutedText("0%");
+        progressText.setPadding(dp(10), 0, 0, 0);
+        progressText.setMinWidth(dp(44));
+        progressText.setGravity(Gravity.END);
+
+        phaseView = mutedText("Menunggu");
+        phaseView.setPadding(0, dp(8), 0, 0);
+
+        cancelButton = dangerButton("Batal", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                cancelRequested = true;
+                log("Permintaan batal diterima.");
+                Process p = activeProcess;
+                if (p != null) {
+                    try { p.destroy(); } catch (Throwable ignored) {}
+                }
+                setConvertStatus("Membatalkan...");
+            }
+        });
+        cancelButton.setEnabled(false);
+
+        LinearLayout progressTop = new LinearLayout(this);
+        progressTop.setOrientation(LinearLayout.HORIZONTAL);
+        progressTop.setGravity(Gravity.CENTER_VERTICAL);
+        progressTop.addView(progressBar, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        progressTop.addView(progressText);
+
+        LinearLayout progressBottom = new LinearLayout(this);
+        progressBottom.setOrientation(LinearLayout.HORIZONTAL);
+        progressBottom.setGravity(Gravity.CENTER_VERTICAL);
+        progressBottom.setPadding(0, dp(6), 0, 0);
+        progressBottom.addView(phaseView, new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        progressBottom.addView(cancelButton);
+
+        progressRow = new LinearLayout(this);
+        progressRow.setOrientation(LinearLayout.VERTICAL);
+        progressRow.setPadding(0, dp(10), 0, 0);
+        progressRow.addView(progressTop, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        progressRow.addView(progressBottom, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        progressRow.setVisibility(View.GONE);
+
+        autoDeleteBox = new CheckBox(this);
+        autoDeleteBox.setText("Hapus sumber otomatis");
+        autoDeleteBox.setChecked(autoDeleteSource);
+        styleChoice(autoDeleteBox);
+        autoDeleteBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                if (!isChecked) {
+                    autoDeleteSource = false;
+                    log("Hapus sumber otomatis: nonaktif");
+                    return;
+                }
+                if (autoDeleteSource) {
+                    return;
+                }
+                // Jangan pernah aktifkan tanpa peringatan eksplisit.
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Aktifkan hapus sumber?")
+                        .setMessage("File sumber (ISO/CUE/BIN/CHD) akan DIHAPUS setelah proses "
+                                + "berhasil dan file hasil sudah terverifikasi ada.\n\n"
+                                + "File yang dihapus tidak bisa dikembalikan. Aktifkan hanya jika "
+                                + "kamu punya salinan lain.")
+                        .setPositiveButton("Aktifkan", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                autoDeleteSource = true;
+                                log("Hapus sumber otomatis: aktif (dengan verifikasi hasil).");
+                            }
+                        })
+                        .setNegativeButton("Batal", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                autoDeleteSource = false;
+                                autoDeleteBox.setChecked(false);
+                            }
+                        })
+                        .setOnCancelListener(new DialogInterface.OnCancelListener() {
+                            @Override
+                            public void onCancel(DialogInterface dialog) {
+                                autoDeleteSource = false;
+                                autoDeleteBox.setChecked(false);
+                            }
+                        })
+                        .show();
+            }
+        });
+        TextView autoDeleteHint = mutedText("Hanya setelah hasil terverifikasi ada. Berlaku semua mode.");
+        autoDeleteHint.setPadding(0, 0, 0, dp(2));
+        LinearLayout.LayoutParams autoDeleteLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        autoDeleteLp.topMargin = dp(12);
+
+        statusCard = card();
+        statusCard.addView(convertStatusTitleView);
+        statusCard.addView(convertStatusView);
+        statusCard.addView(progressRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        primaryButton = primaryButton("Pilih ISO/CUE → CHD", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                onPrimaryAction();
+            }
+        });
+
+        TextView destTitle = sectionTitle("Folder tujuan");
+        destView = new TextView(this);
+        destView.setText(outputStatusText());
+        destView.setTextSize(13);
+        destView.setTextColor(COLOR_TEXT);
+        destDetailView = mutedText(outputDetailText());
+        destDetailView.setPadding(0, dp(2), 0, 0);
+        hintView = mutedText("");
+        hintView.setPadding(0, dp(4), 0, 0);
+
+        changeDestView = secondaryButton("Ganti", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                log("Tombol Ganti Folder Output ditekan.");
+                pendingIsoUri = null;
+                pickIsoAfterFolder = false;
+                openOutputPicker();
+            }
+        });
+
+        LinearLayout destTop = new LinearLayout(this);
+        destTop.setOrientation(LinearLayout.HORIZONTAL);
+        destTop.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout destInfo = new LinearLayout(this);
+        destInfo.setOrientation(LinearLayout.VERTICAL);
+        destInfo.addView(destTitle);
+        destInfo.addView(destView);
+        destInfo.addView(destDetailView);
+        destTop.addView(destInfo, new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        destTop.addView(changeDestView);
+
+        destCard = card();
+        destCard.addView(destTop);
+        destCard.addView(hintView);
+
+        advancedToggle = linkText(
+                advancedOpen ? "Sembunyikan opsi lanjutan" : "Tampilkan opsi lanjutan",
+                new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                advancedOpen = !advancedOpen;
+                advancedPanel.setVisibility(advancedOpen ? View.VISIBLE : View.GONE);
+                advancedToggle.setText(advancedOpen ? "Sembunyikan opsi lanjutan" : "Tampilkan opsi lanjutan");
+                settings.setBool("advancedOpen", advancedOpen);
+            }
+        });
+        advancedToggle.setPadding(dp(4), dp(8), dp(4), dp(4));
+
+        advancedPanel = new LinearLayout(this);
+        advancedPanel.setOrientation(LinearLayout.VERTICAL);
+        advancedPanel.setVisibility(advancedOpen ? View.VISIBLE : View.GONE);
+
+        emuOptionsPanel = card();
+        emuOptionsPanel.addView(sectionTitle("Opsi Emulator (CHD)"));
+
+        emuOptionsPanel.addView(sectionTitle("Jenis Media (CD/DVD)"));
+        chdMediaGroup = new RadioGroup(this);
+        chdMediaGroup.setOrientation(RadioGroup.HORIZONTAL);
+        RadioButton chdAuto = new RadioButton(this);
+        chdAuto.setText("Otomatis");
+        chdAuto.setId(1201);
+        styleChoice(chdAuto);
+        RadioButton chdCd = new RadioButton(this);
+        chdCd.setText("CD");
+        chdCd.setId(1202);
+        styleChoice(chdCd);
+        RadioButton chdDvd = new RadioButton(this);
+        chdDvd.setText("DVD");
+        chdDvd.setId(1203);
+        styleChoice(chdDvd);
+        chdMediaGroup.addView(chdAuto);
+        chdMediaGroup.addView(chdCd);
+        chdMediaGroup.addView(chdDvd);
+        if (chdMediaType == 1) {
+            chdCd.setChecked(true);
+        } else if (chdMediaType == 2) {
+            chdDvd.setChecked(true);
+        } else {
+            chdAuto.setChecked(true);
+        }
+        chdMediaGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                chdMediaType = checkedId == 1202 ? 1 : (checkedId == 1203 ? 2 : 0);
+                settings.setInt("chdMediaType", chdMediaType);
+                log("Jenis media CHD: " + mediaTypeName(chdMediaType));
+            }
+        });
+        emuOptionsPanel.addView(chdMediaGroup);
+        emuOptionsPanel.addView(mutedText("Otomatis: >700 MiB dianggap DVD."));
+
+        verifyBox = new CheckBox(this);
+        verifyBox.setText("Verifikasi CHD");
+        verifyBox.setChecked(verifyChd);
+        styleChoice(verifyBox);
+        verifyBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                verifyChd = isChecked;
+                settings.setBool("verifyChd", isChecked);
+                log("Verifikasi CHD: " + (isChecked ? "aktif" : "nonaktif"));
+            }
+        });
+        emuOptionsPanel.addView(verifyBox);
+
+        emuOptionsPanel.addView(sectionTitle("Kompresi CHD"));
+        RadioGroup compressGroup = new RadioGroup(this);
+        compressGroup.setOrientation(RadioGroup.VERTICAL);
+        RadioButton rbFast = new RadioButton(this);
+        rbFast.setText("Cepat");
+        rbFast.setId(1101);
+        styleChoice(rbFast);
+        RadioButton rbBalanced = new RadioButton(this);
+        rbBalanced.setText("Seimbang");
+        rbBalanced.setId(1102);
+        styleChoice(rbBalanced);
+        RadioButton rbSmall = new RadioButton(this);
+        rbSmall.setText("Kecil");
+        rbSmall.setId(1103);
+        styleChoice(rbSmall);
+        compressGroup.addView(rbFast);
+        compressGroup.addView(rbBalanced);
+        compressGroup.addView(rbSmall);
+        if (compressionPreset == ChdConverter.COMPRESS_FAST) {
+            rbFast.setChecked(true);
+        } else if (compressionPreset == ChdConverter.COMPRESS_BALANCED) {
+            rbBalanced.setChecked(true);
+        } else {
+            rbSmall.setChecked(true);
+        }
+        compressGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                if (checkedId == 1101) {
+                    compressionPreset = ChdConverter.COMPRESS_FAST;
+                } else if (checkedId == 1102) {
+                    compressionPreset = ChdConverter.COMPRESS_BALANCED;
+                } else {
+                    compressionPreset = ChdConverter.COMPRESS_SMALL;
+                }
+                settings.setInt("compressionPreset", compressionPreset);
+                log("Kompresi CHD: " + ChdConverter.compressionPresetName(compressionPreset));
+            }
+        });
+        emuOptionsPanel.addView(compressGroup);
+        advancedPanel.addView(emuOptionsPanel);
+
+        oplOptionsPanel = card();
+        oplOptionsPanel.addView(sectionTitle("Opsi PS2 / OPL (ISO)"));
+
+        oplOptionsPanel.addView(sectionTitle("Subfolder (CD/DVD)"));
+        oplMediaGroup = new RadioGroup(this);
+        oplMediaGroup.setOrientation(RadioGroup.HORIZONTAL);
+        RadioButton rbAuto = new RadioButton(this);
+        rbAuto.setText("Otomatis");
+        rbAuto.setId(1001);
+        styleChoice(rbAuto);
+        RadioButton rbCd = new RadioButton(this);
+        rbCd.setText("CD");
+        rbCd.setId(1002);
+        styleChoice(rbCd);
+        RadioButton rbDvd = new RadioButton(this);
+        rbDvd.setText("DVD");
+        rbDvd.setId(1003);
+        styleChoice(rbDvd);
+        oplMediaGroup.addView(rbAuto);
+        oplMediaGroup.addView(rbCd);
+        oplMediaGroup.addView(rbDvd);
+        if (oplMediaType == 1) {
+            rbCd.setChecked(true);
+        } else if (oplMediaType == 2) {
+            rbDvd.setChecked(true);
+        } else {
+            rbAuto.setChecked(true);
+        }
+        oplMediaGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                oplMediaType = checkedId == 1002 ? 1 : (checkedId == 1003 ? 2 : 0);
+                settings.setInt("oplMediaType", oplMediaType);
+                log("Subfolder OPL: " + mediaTypeName(oplMediaType));
+            }
+        });
+        oplOptionsPanel.addView(oplMediaGroup);
+        oplOptionsPanel.addView(mutedText("Otomatis: >700 MiB masuk DVD."));
+
+        CheckBox renameBox = new CheckBox(this);
+        renameBox.setText("Rename GAMEID.Judul.iso");
+        renameBox.setChecked(oplRename);
+        styleChoice(renameBox);
+        renameBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                oplRename = isChecked;
+                settings.setBool("oplRename", isChecked);
+                log("Rename OPL: " + (isChecked ? "aktif" : "nonaktif"));
+            }
+        });
+        oplOptionsPanel.addView(renameBox);
+
+        CheckBox splitBox = new CheckBox(this);
+        splitBox.setText("Pecah >=4 GiB (FAT32)");
+        splitBox.setChecked(oplSplit);
+        styleChoice(splitBox);
+        splitBox.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(android.widget.CompoundButton buttonView, boolean isChecked) {
+                oplSplit = isChecked;
+                settings.setBool("oplSplit", isChecked);
+                log("Pecah untuk FAT32: " + (isChecked ? "aktif" : "nonaktif"));
+            }
+        });
+        oplOptionsPanel.addView(splitBox);
+
+        TextView oplHelp = mutedText("Pecah: ul.* + ul.cfg di root USB.");
+        oplHelp.setPadding(0, dp(6), 0, 0);
+        oplOptionsPanel.addView(oplHelp);
+        advancedPanel.addView(oplOptionsPanel);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(COLOR_BG);
+        int rootPad = dp(16);
+        root.setPadding(rootPad, rootPad, rootPad, rootPad);
+        root.addView(header);
+        root.addView(space(dp(14)));
+        root.addView(tabRow, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(space(dp(14)));
+        root.addView(statusCard);
+        root.addView(space(dp(12)));
+        root.addView(primaryButton, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(space(dp(12)));
+        root.addView(destCard);
+        root.addView(autoDeleteBox, autoDeleteLp);
+        root.addView(autoDeleteHint);
+        root.addView(advancedToggle);
+        root.addView(advancedPanel);
+
+        ScrollView rootScroll = new ScrollView(this);
+        rootScroll.setFillViewport(true);
+        rootScroll.setBackgroundColor(COLOR_BG);
+        rootScroll.addView(root, new ScrollView.LayoutParams(
+                ScrollView.LayoutParams.MATCH_PARENT,
+                ScrollView.LayoutParams.WRAP_CONTENT));
+
+        setMode(mode);
+        setContentView(rootScroll);
+
+        IntentFilter usbFilter = new IntentFilter(ACTION_USB_PERMISSION);
+        usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
+        usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+        if (Build.VERSION.SDK_INT >= 33) {
+            // Android 13+ wajib menyebut exported/not-exported untuk broadcast non-sistem.
+            // Context.RECEIVER_NOT_EXPORTED = 0x4 (konstanta belum ada di android.jar lama).
+            registerReceiver(usbPermissionReceiver, usbFilter, 0x4);
+        } else {
+            registerReceiver(usbPermissionReceiver, usbFilter);
+        }
+        log("Receiver USB terdaftar.");
+    }
+
+    @Override
+    protected void onDestroy() {
+        try {
+            unregisterReceiver(usbPermissionReceiver);
+        } catch (Throwable t) {
+            logThrowable("Gagal unregister receiver", t);
+        }
+        pendingPermissionDevice = null;
+        closeCurrentScsi();
+        releaseConversionWakeLock();
+        closeLogFile();
+        super.onDestroy();
+    }
+
+    private Button button(String text, View.OnClickListener listener) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setOnClickListener(listener);
+        return b;
+    }
+
+    private Button primaryButton(String text, View.OnClickListener listener) {
+        Button b = button(text, listener);
+        b.setTextColor(Color.WHITE);
+        b.setTextSize(15);
+        b.setBackground(makeButtonBackground(COLOR_PRIMARY, COLOR_PRIMARY_DARK, dp(14)));
+        b.setPadding(dp(16), dp(14), dp(16), dp(14));
+        return b;
+    }
+
+    private TextView secondaryButton(String text, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(13);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(COLOR_PRIMARY);
+        tv.setGravity(Gravity.CENTER);
+        tv.setPadding(dp(12), dp(8), dp(12), dp(8));
+        tv.setBackground(makeButtonBackground(COLOR_SURFACE, COLOR_SURFACE_ALT, dp(12)));
+        tv.setOnClickListener(listener);
+        return tv;
+    }
+
+    private Button dangerButton(String text, View.OnClickListener listener) {
+        Button b = button(text, listener);
+        b.setTextColor(COLOR_DANGER);
+        b.setBackground(makeButtonBackground(COLOR_DANGER_BG, Color.parseColor("#FEE2E2"), dp(12)));
+        b.setPadding(dp(12), dp(8), dp(12), dp(8));
+        return b;
+    }
+
+    private TextView linkText(String text, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(COLOR_PRIMARY);
+        tv.setTextSize(13);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER_VERTICAL);
+        tv.setPadding(dp(6), dp(6), dp(6), dp(6));
+        tv.setOnClickListener(listener);
+        return tv;
+    }
+
+    private TextView mutedText(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12);
+        tv.setTextColor(COLOR_MUTED);
+        return tv;
+    }
+
+    private TextView sectionTitle(String text) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(14);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(COLOR_TEXT);
+        tv.setPadding(0, 0, 0, dp(6));
+        return tv;
+    }
+
+    private LinearLayout card() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(makeCardBackground(COLOR_SURFACE, COLOR_BORDER, dp(16)));
+        int p = dp(14);
+        card.setPadding(p, p, p, p);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        card.setLayoutParams(lp);
+        return card;
+    }
+
+    private View space(int h) {
+        View v = new View(this);
+        v.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, h));
+        return v;
+    }
+
+    private LinearLayout.LayoutParams tabParam() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0,
+                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.leftMargin = dp(2);
+        lp.rightMargin = dp(2);
+        return lp;
+    }
+
+    private void styleChoice(TextView tv) {
+        tv.setTextColor(COLOR_TEXT);
+        tv.setTextSize(14);
+    }
+
+    private void setGroupEnabled(RadioGroup group, boolean enabled) {
+        if (group == null) return;
+        group.setEnabled(enabled);
+        for (int i = 0; i < group.getChildCount(); i++) {
+            group.getChildAt(i).setEnabled(enabled);
+        }
+    }
+
+    private Button tabButton(String text, View.OnClickListener listener) {
+        Button b = button(text, listener);
+        b.setTextSize(13);
+        b.setPadding(dp(8), dp(10), dp(8), dp(10));
+        b.setBackground(makeButtonBackground(Color.TRANSPARENT, Color.parseColor("#E5ECF8"), dp(10)));
+        return b;
+    }
+
+    private GradientDrawable makeCardBackground(int color, int stroke, int radius) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(radius);
+        d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private StateListDrawable makeButtonBackground(int normal, int pressed, int radius) {
+        GradientDrawable n = new GradientDrawable();
+        n.setColor(normal);
+        n.setCornerRadius(radius);
+        GradientDrawable p = new GradientDrawable();
+        p.setColor(pressed);
+        p.setCornerRadius(radius);
+        GradientDrawable dis = new GradientDrawable();
+        dis.setColor(Color.parseColor("#E5E7EB"));
+        dis.setCornerRadius(radius);
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{-android.R.attr.state_enabled}, dis);
+        s.addState(new int[]{android.R.attr.state_pressed}, p);
+        s.addState(new int[]{}, n);
+        return s;
+    }
+
+    private void setMode(int newMode) {
+        mode = newMode;
+        boolean emu = mode == MODE_EMULATOR;
+        boolean opl = mode == MODE_OPL;
+        boolean extract = mode == MODE_EXTRACT;
+        if (primaryButton != null) {
+            if (emu) {
+                primaryButton.setText("Pilih ISO/CUE → CHD");
+            } else if (opl) {
+                primaryButton.setText("Pilih ISO → OPL");
+            } else {
+                primaryButton.setText("Pilih CHD → Ekstrak");
+            }
+        }
+        styleTab(emuTab, emu);
+        styleTab(oplTab, opl);
+        styleTab(extractTab, extract);
+        if (emuOptionsPanel != null) {
+            emuOptionsPanel.setVisibility(emu ? View.VISIBLE : View.GONE);
+        }
+        if (oplOptionsPanel != null) {
+            oplOptionsPanel.setVisibility(opl ? View.VISIBLE : View.GONE);
+        }
+        if (advancedToggle != null) {
+            advancedToggle.setVisibility(extract ? View.GONE : View.VISIBLE);
+        }
+        if (advancedPanel != null && extract) {
+            advancedPanel.setVisibility(View.GONE);
+            advancedOpen = false;
+            advancedToggle.setText("Tampilkan opsi lanjutan");
+        }
+        if (destView != null) {
+            updateOutputStatus();
+        }
+        if (hintView != null) {
+            if (emu) {
+                hintView.setText("Hasil: .chd");
+            } else if (opl) {
+                hintView.setText("Hasil: ISO ke CD/ atau DVD/");
+            } else {
+                hintView.setText("Hasil: ISO atau BIN+CUE");
+            }
+        }
+        if (convertStatusView != null && !isBusy()) {
+            convertStatusView.setText(readyStatusText());
+            styleStatusState("ready");
+        }
+        if (settings != null) {
+            settings.setInt("mode", mode);
+            settings.setBool("advancedOpen", advancedOpen);
+        }
+    }
+
+    private void styleTab(Button b, boolean selected) {
+        if (b == null) return;
+        b.setBackground(makeButtonBackground(selected ? COLOR_PRIMARY : Color.TRANSPARENT,
+                selected ? COLOR_PRIMARY_DARK : Color.parseColor("#E5ECF8"), dp(10)));
+        b.setTextColor(selected ? Color.WHITE : COLOR_TEXT);
+    }
+
+    private String readyStatusText() {
+        if (mode == MODE_EMULATOR) return "Siap. Pilih ISO/CUE.";
+        if (mode == MODE_OPL) return "Siap. Pilih ISO.";
+        return "Siap. Pilih CHD.";
+    }
+
+    private String mediaTypeName(int type) {
+        if (type == 1) return "CD";
+        if (type == 2) return "DVD";
+        return "Otomatis";
+    }
+
+    private boolean isBusy() {
+        return progressRow != null && progressRow.getVisibility() == View.VISIBLE;
+    }
+
+    private void styleStatusState(String state) {
+        if (statusCard == null || convertStatusTitleView == null || convertStatusView == null) return;
+        int bg = COLOR_SURFACE;
+        int stroke = COLOR_BORDER;
+        int title = COLOR_MUTED;
+        String label = "Status";
+        if ("busy".equals(state)) {
+            bg = Color.parseColor("#EFF6FF");
+            stroke = Color.parseColor("#BFDBFE");
+            title = COLOR_PRIMARY;
+            label = "Sedang berjalan";
+        } else if ("ok".equals(state)) {
+            bg = Color.parseColor("#ECFDF5");
+            stroke = Color.parseColor("#A7F3D0");
+            title = COLOR_SUCCESS;
+            label = "Selesai";
+        } else if ("error".equals(state)) {
+            bg = COLOR_DANGER_BG;
+            stroke = Color.parseColor("#FECACA");
+            title = COLOR_DANGER;
+            label = "Perlu perhatian";
+        } else if ("ready".equals(state)) {
+            label = "Siap";
+        }
+        statusCard.setBackground(makeCardBackground(bg, stroke, dp(16)));
+        convertStatusTitleView.setText(label);
+        convertStatusTitleView.setTextColor(title);
+        convertStatusView.setTextColor(COLOR_TEXT);
+    }
+
+    private void onPrimaryAction() {
+        if (mode == MODE_EMULATOR) {
+            log("Tombol Pilih ISO → CHD ditekan.");
+            openIsoPicker();
+        } else if (mode == MODE_OPL) {
+            log("Tombol Pilih ISO → OPL ditekan.");
+            openIsoPicker();
+        } else {
+            log("Tombol Pilih CHD → Ekstrak ditekan.");
+            openChdPicker();
+        }
+    }
+
+    private void showOverflowMenu(View anchor) {
+        boolean idle = !isBusy();
+        boolean connected = currentScsi != null;
+
+        PopupMenu menu = new PopupMenu(this, anchor);
+        MenuItem analyzeItem = menu.getMenu().add(0, 1, 0, "Cek & Analisis USB");
+        MenuItem scanItem = menu.getMenu().add(0, 5, 1, "Scan baca USB (read-only)");
+        MenuItem exfatItem = menu.getMenu().add(0, 2, 2, "Format exFAT");
+        MenuItem fat32Item = menu.getMenu().add(0, 3, 3, "Format FAT32");
+        MenuItem disconnectItem = menu.getMenu().add(0, 6, 4, "Putuskan koneksi USB");
+        menu.getMenu().add(0, 4, 5, "Lihat Log");
+        MenuItem forgetDestItem = menu.getMenu().add(0, 8, 6, "Lupakan folder tujuan");
+        menu.getMenu().add(0, 7, 7, "Panduan");
+
+        analyzeItem.setEnabled(idle);
+        scanItem.setEnabled(idle && connected);
+        exfatItem.setEnabled(idle && connected);
+        fat32Item.setEnabled(idle && connected);
+        disconnectItem.setEnabled(idle && connected);
+        forgetDestItem.setEnabled(idle && OutputFolder.get(this) != null);
+
+        menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
+            @Override
+            public boolean onMenuItemClick(MenuItem item) {
+                switch (item.getItemId()) {
+                    case 1:
+                        log("Menu: Cek & Analisis USB.");
+                        checkUsbDevices();
+                        return true;
+                    case 2:
+                        confirmExfatFormat();
+                        return true;
+                    case 3:
+                        confirmFat32Format();
+                        return true;
+                    case 4:
+                        showLogDialog();
+                        return true;
+                    case 5:
+                        confirmUsbScan();
+                        return true;
+                    case 6:
+                        disconnectUsb();
+                        return true;
+                    case 7:
+                        showHelpDialog();
+                        return true;
+                    case 8:
+                        forgetOutputFolder();
+                        return true;
+                    default:
+                        return false;
+                }
+            }
+        });
+        menu.show();
+    }
+
+    private void showHelpDialog() {
+        String guide = "Emulator: ISO/CUE → CHD\n"
+                + "PS2 / OPL: ISO → CD/ atau DVD/\n"
+                + "Ekstrak: CHD → ISO / BIN+CUE\n\n"
+                + "Default: /sdcard/Download/PS2CHD\n"
+                + "Folder pilihan disimpan selama izin masih berlaku.\n"
+                + "Opsi Hapus sumber otomatis berlaku untuk semua mode.";
+        new AlertDialog.Builder(this)
+                .setTitle("Panduan")
+                .setMessage(guide)
+                .setPositiveButton("Tutup", null)
+                .show();
+    }
+
+    /** Kembali ke folder otomatis dan cabut izin folder tersimpan. */
+    private void forgetOutputFolder() {
+        OutputFolder.clearMemory(this);
+        updateOutputStatus();
+        log("Folder tujuan dilupakan; kembali ke otomatis.");
+        setConvertStatus("Folder tujuan: otomatis.");
+        styleStatusState("ready");
+        Toast.makeText(this, "Folder tujuan kembali ke otomatis.", Toast.LENGTH_SHORT).show();
+    }
+
+    private void disconnectUsb() {
+        if (currentScsi == null) {
+            Toast.makeText(this, "Tidak ada koneksi USB.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        closeCurrentScsi();
+        setConvertStatus("Koneksi USB diputus. Flashdisk bisa dipakai aplikasi lain.");
+        styleStatusState("ready");
+        Toast.makeText(this, "Koneksi USB diputus.", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showUsbResultDialog(final String title, final String summary, final String detail, final boolean hasWarning) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                TextView tv = new TextView(MainActivity.this);
+                tv.setText(detail == null || detail.length() == 0 ? "(tidak ada detail)" : detail);
+                tv.setTextSize(12);
+                tv.setTextIsSelectable(true);
+                int pad = dp(12);
+                tv.setPadding(pad, pad, pad, pad);
+                ScrollView sv = new ScrollView(MainActivity.this);
+                sv.addView(tv);
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle(title)
+                        .setMessage(summary)
+                        .setView(sv)
+                        .setPositiveButton("Tutup", null)
+                        .setNeutralButton("Salin log", new DialogInterface.OnClickListener() {
+                            @Override
+                            public void onClick(DialogInterface dialog, int which) {
+                                copyLogToClipboard();
+                            }
+                        })
+                        .show();
+                Toast.makeText(MainActivity.this, summary, Toast.LENGTH_LONG).show();
+                setConvertStatus(summary);
+                styleStatusState(hasWarning ? "error" : "ok");
+            }
+        });
+    }
+
+    private void confirmUsbScan() {
+        log("Menu: Scan baca USB.");
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu proses yang sedang berjalan.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (currentScsi == null) {
+            log("Flashdisk belum terhubung. Cek USB OTG dulu.");
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Scan baca USB")
+                .setMessage("Membaca seluruh permukaan flashdisk (read-only) untuk mencari "
+                        + "area yang error/lambat.\n\nPerangkat:\n" + currentUsbInfo()
+                        + "\n\nTidak menulis apa pun dan tidak memperbaiki kerusakan. "
+                        + "Scan bisa lama untuk kapasitas besar.")
+                .setPositiveButton("Mulai", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        startUsbScan();
+                    }
+                })
+                .setNegativeButton("Batal", null)
+                .show();
+    }
+
+    private void startUsbScan() {
+        final UsbScsi scsi = currentScsi;
+        if (scsi == null) {
+            log("Flashdisk tidak terhubung.");
+            return;
+        }
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu proses yang sedang berjalan.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        cancelRequested = false;
+        setConvertBusy(true, "Memindai USB (read-only)...");
+        setPhaseAsync("Memindai USB");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                long blockSize = Math.max(1, scsi.blockSize());
+                long blocks = scsi.blockCount();
+                // 512 KiB per perintah baca: jauh lebih sedikit overhead daripada 64 KiB.
+                int blocksPerChunk = (int) Math.max(1, (512 * 1024) / blockSize);
+                if (blocksPerChunk > 65535) {
+                    blocksPerChunk = 65535;
+                }
+                byte[] buf = new byte[(int) (blocksPerChunk * blockSize)];
+                long totalChunks = (blocks + blocksPerChunk - 1) / blocksPerChunk;
+                long errors = 0;
+                long badBlocks = 0;
+                long processedBlocks = 0;
+                int consecutiveErrors = 0;
+                int lastPercent = -1;
+                long started = System.currentTimeMillis();
+
+                logAsync("Scan baca: " + (blocks * blockSize / (1024L * 1024L))
+                        + " MiB, blok " + blockSize + " byte, "
+                        + (blocksPerChunk * blockSize / 1024) + " KiB/chunk.");
+                try {
+                    for (long chunk = 0; chunk < totalChunks; chunk++) {
+                        if (cancelRequested) {
+                            logAsync("Scan baca dibatalkan.");
+                            break;
+                        }
+                        long lba = chunk * blocksPerChunk;
+                        int count = (int) Math.min(blocksPerChunk, blocks - lba);
+
+                        boolean ok = false;
+                        Throwable lastError = null;
+                        // Retry sekali: error sesaat sering hilang pada flashdisk lambat.
+                        for (int attempt = 0; attempt < 2 && !ok; attempt++) {
+                            if (cancelRequested) break;
+                            try {
+                                scsi.read(lba, count, buf);
+                                ok = true;
+                            } catch (Throwable t) {
+                                lastError = t;
+                            }
+                        }
+                        if (!ok) {
+                            errors++;
+                            badBlocks += count;
+                            consecutiveErrors++;
+                            if (errors <= 20) {
+                                logAsync("Error baca area LBA " + lba + "-"
+                                        + (lba + count - 1) + " ("
+                                        + (count * blockSize / 1024) + " KiB): " + lastError);
+                            }
+                            if (consecutiveErrors >= 16) {
+                                logAsync("Terlalu banyak area error berurutan, scan dihentikan.");
+                                break;
+                            }
+                        } else {
+                            consecutiveErrors = 0;
+                        }
+                        processedBlocks += count;
+
+                        int percent = (int) ((chunk + 1) * 100 / totalChunks);
+                        if (percent != lastPercent) {
+                            lastPercent = percent;
+                            setProgressAsync(percent);
+                            setStatusAsync("Scan baca USB: " + percent + "%");
+                        }
+                    }
+                } catch (Throwable t) {
+                    logAsync("Scan baca gagal: " + t);
+                }
+
+                long elapsedMs = Math.max(1, System.currentTimeMillis() - started);
+                long seconds = Math.max(1, elapsedMs / 1000);
+                double scannedMiB = processedBlocks * (double) blockSize / (1024.0 * 1024.0);
+                String speed = String.format(Locale.US, "%.1f", scannedMiB * 1000.0 / elapsedMs);
+                final String summary = (cancelRequested ? "Scan dibatalkan: " : "Scan selesai: ")
+                        + errors + " area error (" + badBlocks + " blok), " + seconds + " detik.";
+                logAsync(summary);
+                final String detail = "Scan baca USB (read-only)\n" + summary
+                        + "\nKapasitas: " + (blocks * blockSize / (1024L * 1024L)) + " MiB"
+                        + "\nBlock size: " + blockSize + " byte"
+                        + "\nKecepatan rata-rata: " + speed + " MiB/s";
+                showUsbResultDialog(cancelRequested ? "Scan Dibatalkan" : "Scan Selesai", summary, detail, errors > 0 || cancelRequested);
+                setBusyAsync(false);
+            }
+        }, "usb-scan").start();
+    }
+
+    private boolean ensureUsbReadyForFormat() {
+        final UsbScsi scsi = currentScsi;
+        if (scsi == null) {
+            log("Flashdisk belum terhubung. Cek USB OTG dulu.");
+            Toast.makeText(this, "Flashdisk belum terhubung. Buka Menu > Cek & Analisis USB dulu.", Toast.LENGTH_LONG).show();
+            setConvertStatus("Flashdisk belum terhubung.");
+            styleStatusState("error");
+            return false;
+        }
+        long capacity;
+        try {
+            capacity = scsi.capacityBytes();
+        } catch (Throwable t) {
+            capacity = -1;
+        }
+        if (capacity <= 0) {
+            log("Kapasitas flashdisk tidak valid; format dibatalkan demi keamanan.");
+            Toast.makeText(this, "Kapasitas flashdisk tidak valid. Cek ulang USB.",
+                    Toast.LENGTH_LONG).show();
+            setConvertStatus("Kapasitas USB tidak valid.");
+            styleStatusState("error");
+            return false;
+        }
+        log("Target format diverifikasi: " + describeUsbDeviceShort(scsi.getDevice())
+                + " (" + (capacity / (1024L * 1024L)) + " MiB).");
+        // Cek write-protect dilakukan di background (bukan di UI thread),
+        // karena itu mengirim perintah USB yang bisa memblokir beberapa detik.
+        return true;
+    }
+
+    private void checkWriteProtectedOrThrow(UsbScsi scsi) {
+        boolean writeProtected;
+        try {
+            writeProtected = scsi.isWriteProtected();
+        } catch (Throwable t) {
+            logAsync("Cek write-protect dilewati: " + t.getMessage());
+            return;
+        }
+        if (writeProtected) {
+            throw new IllegalStateException(
+                    "Flashdisk write-protected (read-only). Lepas kunci tulis lalu coba lagi.");
+        }
+    }
+
+    private String currentUsbInfo() {
+        UsbScsi scsi = currentScsi;
+        if (scsi == null) return "(tidak terhubung)";
+        return describeUsbDeviceShort(scsi.getDevice())
+                + "\nKapasitas: " + (scsi.capacityBytes() / (1024L * 1024L)) + " MiB"
+                + "\nBlock size: " + scsi.blockSize() + " byte";
+    }
+
+    private void confirmExfatFormat() {
+        log("Menu: Format exFAT.");
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu proses yang sedang berjalan.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!ensureUsbReadyForFormat()) return;
+        confirmTypedDestructive("Konfirmasi format exFAT",
+                "Format exFAT akan MENGHAPUS semua data di flashdisk.\n\nPerangkat:\n"
+                        + currentUsbInfo()
+                        + "\n\nPastikan flashdisk benar dan jangan cabut saat proses berjalan.",
+                "Format exFAT", new Runnable() {
+                    @Override
+                    public void run() {
+                        startExfatFormat();
+                    }
+                });
+    }
+
+    private void confirmFat32Format() {
+        log("Menu: Format FAT32.");
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu proses yang sedang berjalan.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!ensureUsbReadyForFormat()) return;
+        confirmTypedDestructive("Konfirmasi format FAT32",
+                "Format FAT32 akan MENGHAPUS semua data di flashdisk.\n\nPerangkat:\n"
+                        + currentUsbInfo()
+                        + "\n\nPastikan flashdisk benar dan jangan cabut saat proses berjalan.",
+                "Format FAT32", new Runnable() {
+                    @Override
+                    public void run() {
+                        startFat32Format();
+                    }
+                });
+    }
+
+    /**
+     * Konfirmasi destruktif dua langkah: tampilkan detail perangkat dan minta
+     * user mengetik "HAPUS" supaya tidak salah tekan.
+     */
+    private void confirmTypedDestructive(String title, String message,
+                                         String actionLabel, final Runnable action) {
+        final EditText input = new EditText(this);
+        input.setHint("Ketik HAPUS");
+        input.setSingleLine(true);
+        int pad = dp(12);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad, pad, 0);
+        box.addView(input);
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message + "\n\nKetik HAPUS untuk melanjutkan.")
+                .setView(box)
+                .setPositiveButton(actionLabel, null)
+                .setNegativeButton("Batal", null)
+                .create();
+        dialog.setOnShowListener(new DialogInterface.OnShowListener() {
+            @Override
+            public void onShow(DialogInterface d) {
+                dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(new View.OnClickListener() {
+                            @Override
+                            public void onClick(View v) {
+                                String typed = input.getText().toString()
+                                        .trim().toUpperCase(Locale.US);
+                                if (!"HAPUS".equals(typed)) {
+                                    input.setError("Ketik HAPUS (huruf besar)");
+                                    return;
+                                }
+                                dialog.dismiss();
+                                action.run();
+                            }
+                        });
+            }
+        });
+        dialog.show();
+    }
+
+    private void showLogDialog() {
+        TextView tv = new TextView(this);
+        tv.setText(logText.length() == 0 ? "(kosong)" : logText.toString());
+        tv.setTextSize(11);
+        tv.setTextIsSelectable(true);
+        int pad = dp(12);
+        tv.setPadding(pad, pad, pad, pad);
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
+        new AlertDialog.Builder(this)
+                .setTitle("Log")
+                .setView(sv)
+                .setPositiveButton("Salin", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        copyLogToClipboard();
+                    }
+                })
+                .setNeutralButton("Hapus", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        logText.setLength(0);
+                        log("Log dihapus.");
+                    }
+                })
+                .setNegativeButton("Tutup", null)
+                .show();
+    }
+
+    private int dp(int value) {
+        float density = getResources().getDisplayMetrics().density;
+        return Math.round(value * density);
+    }
+
+    private String outputStatusText() {
+        try {
+            Uri tree = OutputFolder.get(this);
+            if (tree != null) {
+                return "Tujuan: " + OutputFolder.name(this, tree);
+            }
+        } catch (Throwable ignored) {
+        }
+        return "Tujuan: Otomatis";
+    }
+
+    /**
+     * Keterangan lokasi default supaya user tahu ke mana file akan disimpan.
+     */
+    private String outputDetailText() {
+        try {
+            Uri tree = OutputFolder.get(this);
+            if (tree != null) {
+                return "Dipakai semua mode.";
+            }
+        } catch (Throwable ignored) {
+        }
+        return "Default: /sdcard/Download/PS2CHD";
+    }
+
+    private void autoDeleteUri(Uri uri, Uri output) {
+        if (uri == null) {
+            return;
+        }
+        if (output != null && !isUsableOutput(output)) {
+            logAsync("Hapus sumber dilewati: file hasil belum terverifikasi ada/tidak kosong.");
+            return;
+        }
+        List<Uri> one = new ArrayList<Uri>();
+        one.add(uri);
+        autoDeleteUris(one);
+    }
+
+    private void autoDeleteUris(List<Uri> uris, Uri output) {
+        if (output != null && !isUsableOutput(output)) {
+            logAsync("Hapus sumber dilewati: file hasil belum terverifikasi ada/tidak kosong.");
+            return;
+        }
+        autoDeleteUris(uris);
+    }
+
+    /**
+     * Verifikasi hasil sebelum sumber dihapus. Ukuran > 0 dianggap valid;
+     * bila provider tidak memberi ukuran, file harus setidaknya bisa dibuka.
+     */
+    private boolean isUsableOutput(Uri uri) {
+        if (uri == null) {
+            return false;
+        }
+        try {
+            if ("file".equals(uri.getScheme()) && uri.getPath() != null) {
+                File f = new File(uri.getPath());
+                return f.exists() && f.length() > 0;
+            }
+        } catch (Throwable ignored) {
+        }
+        Cursor cursor = null;
+        try {
+            cursor = getContentResolver().query(uri,
+                    new String[]{OpenableColumns.SIZE}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(OpenableColumns.SIZE);
+                if (idx >= 0 && !cursor.isNull(idx)) {
+                    long size = cursor.getLong(idx);
+                    return size > 0;
+                }
+            }
+        } catch (Throwable t) {
+            log("Cek ukuran hasil gagal: " + t);
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        ParcelFileDescriptor pfd = null;
+        try {
+            pfd = getContentResolver().openFileDescriptor(uri, "r");
+            return pfd != null;
+        } catch (Throwable t) {
+            return false;
+        } finally {
+            if (pfd != null) {
+                try {
+                    pfd.close();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private void autoDeleteUris(List<Uri> uris) {
+        if (!autoDeleteSource || uris == null || uris.isEmpty()) {
+            return;
+        }
+        int ok = 0;
+        List<String> failed = new ArrayList<String>();
+        for (Uri uri : uris) {
+            if (uri == null) {
+                continue;
+            }
+            if (deleteDocumentQuietly(uri)) {
+                ok++;
+            } else {
+                failed.add(OutputFolder.name(this, uri));
+            }
+        }
+        if (ok > 0) {
+            logAsync("Hapus sumber otomatis: " + ok + " file.");
+        }
+        if (!failed.isEmpty()) {
+            logAsync("Gagal hapus sumber: " + joinNames(failed));
+        }
+    }
+
+    private boolean deleteDocumentQuietly(Uri uri) {
+        try {
+            if (getContentResolver().delete(uri, null, null) > 0) {
+                return true;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            return DocumentsContract.deleteDocument(getContentResolver(), uri);
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void updateOutputStatus() {
+        if (destView != null) {
+            destView.setText(outputStatusText());
+        }
+        if (destDetailView != null) {
+            destDetailView.setText(outputDetailText());
+        }
+    }
+
+    private void openIsoPicker() {
+        log("Membuka picker ISO...");
+        if (currentScsi != null) {
+            log("Melepas koneksi USB supaya flashdisk bisa diakses file picker.");
+            closeCurrentScsi();
+            setConvertStatus("Koneksi USB dilepas sementara untuk file picker. Setelah selesai, klik ⋮ > Cek & Analisis USB jika perlu.");
+            styleStatusState("ready");
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_OPEN_ISO);
+        } catch (Throwable t) {
+            logThrowable("Gagal buka picker ISO", t);
+        }
+    }
+
+    private void openChdPicker() {
+        log("Membuka picker CHD...");
+        if (currentScsi != null) {
+            log("Melepas koneksi USB supaya flashdisk bisa diakses file picker.");
+            closeCurrentScsi();
+            setConvertStatus("Koneksi USB dilepas sementara untuk file picker. Setelah selesai, klik ⋮ > Cek & Analisis USB jika perlu.");
+            styleStatusState("ready");
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_OPEN_CHD);
+        } catch (Throwable t) {
+            logThrowable("Gagal buka picker CHD", t);
+        }
+    }
+
+    private void openOutputPicker() {
+        log("Membuka picker folder output...");
+        if (currentScsi != null) {
+            log("Melepas koneksi USB supaya flashdisk bisa diakses file picker.");
+            closeCurrentScsi();
+            setConvertStatus("Koneksi USB dilepas sementara untuk file picker. Setelah selesai, klik ⋮ > Cek & Analisis USB jika perlu.");
+            styleStatusState("ready");
+        }
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(intent, REQ_PICK_OUTPUT);
+        } catch (Throwable t) {
+            logThrowable("Gagal buka picker folder output", t);
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        try {
+            if (requestCode == REQ_OPEN_ISO && resultCode == RESULT_OK && data != null) {
+                List<Uri> uris = new ArrayList<Uri>();
+                ClipData clip = data.getClipData();
+                if (clip != null) {
+                    for (int i = 0; i < clip.getItemCount(); i++) {
+                        Uri item = clip.getItemAt(i).getUri();
+                        if (item != null) {
+                            uris.add(item);
+                        }
+                    }
+                } else if (data.getData() != null) {
+                    uris.add(data.getData());
+                }
+
+                boolean oplMode = mode == MODE_OPL;
+                List<Uri> validUris = new ArrayList<Uri>();
+                List<String> invalidNames = new ArrayList<String>();
+                for (Uri u : uris) {
+                    String name = OutputFolder.name(this, u);
+                    if (!oplMode && hasExt(name, ".bin")) {
+                        // BIN adalah pendamping .cue; dicari otomatis saat konversi.
+                        continue;
+                    }
+                    boolean valid = oplMode ? isIsoName(name) : isLikelyDiscImage(name);
+                    if (valid) {
+                        validUris.add(u);
+                    } else {
+                        invalidNames.add(name);
+                    }
+                }
+
+                if (!invalidNames.isEmpty()) {
+                    log("Dilewati (bukan " + (oplMode ? ".iso" : "ISO/IMG/CUE") + "): "
+                            + joinNames(invalidNames));
+                }
+                if (validUris.isEmpty()) {
+                    log("Tidak ada file yang valid dipilih.");
+                    Toast.makeText(this,
+                            oplMode ? "Mode OPL hanya menerima file .iso"
+                                    : "Pilih .iso/.img atau .cue (+ .bin).",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+
+                log("File dipilih: " + validUris.size() + " valid.");
+
+                for (Uri u : uris) {
+                    persistUriPermission(u, data);
+                }
+
+                if (oplMode) {
+                    startOplCopy(validUris);
+                } else if (validUris.size() == 1) {
+                    startSingleOrQueued(validUris.get(0), uris);
+                } else {
+                    startBatchConversion(validUris, uris);
+                }
+            } else if (requestCode == REQ_OPEN_ISO) {
+                log("Pemilihan file dibatalkan.");
+            } else if (requestCode == REQ_OPEN_CHD && resultCode == RESULT_OK && data != null && data.getData() != null) {
+                Uri chd = data.getData();
+                String name = OutputFolder.name(this, chd);
+                if (name == null || !name.toLowerCase(Locale.US).endsWith(".chd")) {
+                    log("File bukan .chd: " + name);
+                    Toast.makeText(this, "Pilih file .chd", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                persistUriPermission(chd, data);
+                log("CHD dipilih: " + name);
+                startExtractChd(chd);
+            } else if (requestCode == REQ_OPEN_CHD) {
+                log("Pemilihan CHD dibatalkan.");
+            } else if (requestCode == REQ_PICK_OUTPUT && resultCode == RESULT_OK
+                    && data != null && data.getData() != null) {
+                Uri tree = data.getData();
+                OutputFolder.takeAndSave(this, tree, data);
+                log("Folder output tersimpan: " + OutputFolder.describe(this, tree));
+                updateOutputStatus();
+
+                if (pendingIsoUri != null) {
+                    Uri iso = pendingIsoUri;
+                    List<Uri> selected = pendingSelected;
+                    pendingIsoUri = null;
+                    pendingSelected = null;
+                    startConversion(iso, isCueName(OutputFolder.name(this, iso)),
+                            selected, null, null);
+                } else if (pendingChdUri != null) {
+                    Uri chd = pendingChdUri;
+                    pendingChdUri = null;
+                    startExtractWithDest(chd, tree, null);
+                } else if (pickIsoAfterFolder) {
+                    pickIsoAfterFolder = false;
+                    openIsoPicker();
+                }
+            } else if (requestCode == REQ_PICK_OUTPUT) {
+                log("Pemilihan folder output dibatalkan.");
+            }
+        } catch (Throwable t) {
+            logThrowable("Gagal memproses hasil picker", t);
+        }
+    }
+
+    /**
+     * Simpan izin hanya untuk flag yang benar-benar diberikan provider.
+     * Meminta WRITE saat provider hanya memberi READ membuat seluruh panggilan
+     * gagal dan izin READ ikut hilang.
+     */
+    private void persistUriPermission(Uri uri, Intent data) {
+        if (uri == null) {
+            return;
+        }
+        int flags = data == null ? 0 : data.getFlags()
+                & (Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+        if (flags == 0) {
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+        }
+        try {
+            getContentResolver().takePersistableUriPermission(uri, flags);
+        } catch (Throwable ignored) {
+            // Provider tidak mendukung persistable grant; grant sementara tetap berlaku.
+        }
+    }
+
+    /**
+     * Folder default output otomatis: /sdcard/Download/PS2CHD lewat MediaStore.
+     * Null berarti API < 29 sehingga user harus memilih folder SAF manual.
+     */
+    private String autoOutputMediaPath() {
+        return Build.VERSION.SDK_INT < 29 ? null : "Download/PS2CHD";
+    }
+
+    private void startChdConversion(final Uri iso, Uri treeOverride,
+                                    final String mediaRelativePath) {
+        final Uri tree = treeOverride == null ? OutputFolder.get(this) : treeOverride;
+        if (tree == null && mediaRelativePath == null) {
+            log("Folder output tidak valid. Pilih folder output dulu.");
+            pendingIsoUri = iso;
+            openOutputPicker();
+            return;
+        }
+        if (tree != null) {
+            log("Folder output dipakai: " + OutputFolder.describe(this, tree));
+        }
+        final String srcName = OutputFolder.name(this, iso);
+        cancelRequested = false;
+        batchMode = false;
+        progressBase = 0; progressSpan = 100; lastProgress = 0;
+        setConvertBusy(true, "Menyiapkan konversi: " + srcName);
+        log("Mulai konversi ISO -> CHD di background...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Uri dest = ChdConverter.convert(
+                            MainActivity.this,
+                            iso,
+                            tree,
+                            mediaRelativePath,
+                            chdMediaType,
+                            verifyChd,
+                            compressionPreset,
+                            new ChdConverter.Logger() {
+                                @Override
+                                public void log(String message) {
+                                    logAsync(message);
+                                    updateStatusFromLog(srcName, message);
+                                }
+                            },
+                            new ChdConverter.CancelToken() {
+                                @Override
+                                public boolean isCancelled() {
+                                    return cancelRequested;
+                                }
+                                @Override
+                                public void setProcess(Process process) {
+                                    activeProcess = process;
+                                }
+                            });
+                    logAsync("SELESAI: " + srcName + " -> CHD tersimpan di folder tujuan.");
+                    autoDeleteUri(iso, dest);
+                    setStatusAsync("Selesai: " + srcName);
+                } catch (ChdConverter.CancelledException e) {
+                    logAsync("DIBATALKAN: " + e.getMessage());
+                    setStatusAsync("Dibatalkan: " + srcName);
+                } catch (Throwable t) {
+                    logAsync("GAGAL konversi: " + srcName + "\n" + throwableToString(t));
+                    setStatusAsync("Gagal: " + srcName + " (lihat log)");
+                } finally {
+                    setBusyAsync(false);
+                }
+            }
+        }, "chd-convert").start();
+    }
+
+    private void startCueConversion(final Uri cue, final List<Uri> selected,
+                                    Uri treeOverride,
+                                    final String mediaRelativePath) {
+        final Uri tree = treeOverride == null ? OutputFolder.get(this) : treeOverride;
+        if (tree == null && mediaRelativePath == null) {
+            log("Folder output tidak valid. Pilih folder output dulu.");
+            pendingIsoUri = cue;
+            pendingSelected = selected;
+            openOutputPicker();
+            return;
+        }
+        if (tree != null) {
+            log("Folder output dipakai: " + OutputFolder.describe(this, tree));
+        }
+        cancelRequested = false;
+        batchMode = false; progressBase = 0; progressSpan = 100; lastProgress = 0;
+        setConvertBusy(true, "Menyiapkan konversi CUE/BIN...");
+        log("Mulai konversi CUE/BIN -> CHD di background...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Uri dest = ChdConverter.convertCue(
+                            MainActivity.this,
+                            cue,
+                            selected,
+                            tree,
+                            mediaRelativePath,
+                            verifyChd,
+                            compressionPreset,
+                            new ChdConverter.Logger() {
+                                @Override
+                                public void log(String message) {
+                                    logAsync(message);
+                                    updateStatusFromLog(OutputFolder.name(MainActivity.this, cue), message);
+                                }
+                            },
+                            new ChdConverter.CancelToken() {
+                                @Override
+                                public boolean isCancelled() {
+                                    return cancelRequested;
+                                }
+                                @Override
+                                public void setProcess(Process process) {
+                                    activeProcess = process;
+                                }
+                            });
+                    logAsync("SELESAI: CUE/BIN -> CHD tersimpan di folder tujuan.");
+                    autoDeleteUris(ChdConverter.cueSourceUris(
+                            MainActivity.this, cue, selected), dest);
+                    setStatusAsync("Selesai");
+                } catch (ChdConverter.CancelledException e) {
+                    logAsync("DIBATALKAN: " + e.getMessage());
+                    setStatusAsync("Dibatalkan");
+                } catch (Throwable t) {
+                    logAsync("GAGAL konversi CUE/BIN\n" + throwableToString(t));
+                    setStatusAsync("Gagal (lihat log)");
+                } finally {
+                    setBusyAsync(false);
+                }
+            }
+        }, "cue-convert").start();
+    }
+
+    private void startSingleOrQueued(final Uri iso, final List<Uri> selected) {
+        final boolean cue = isCueName(OutputFolder.name(this, iso));
+        Uri tree = OutputFolder.get(this);
+        if (tree == null) {
+            String mediaPath = autoOutputMediaPath();
+            if (mediaPath != null) {
+                log("Folder output belum dipilih. Memakai folder otomatis: /sdcard/"
+                        + OutputFolder.mediaStoreRelativePath(mediaPath) + " (MediaStore)");
+                startConversion(iso, cue, selected, null, mediaPath);
+            } else {
+                log("Output otomatis butuh Android 10+. Pilih folder output dulu.");
+                pendingIsoUri = iso;
+                pendingSelected = selected;
+                pickIsoAfterFolder = false;
+                openOutputPicker();
+            }
+        } else {
+            startConversion(iso, cue, selected, tree, null);
+        }
+    }
+
+    private void startConversion(Uri source, boolean cue, List<Uri> selected,
+                                 Uri tree, String mediaPath) {
+        if (cue) {
+            startCueConversion(source, selected, tree, mediaPath);
+        } else {
+            startChdConversion(source, tree, mediaPath);
+        }
+    }
+
+    private void startExtractChd(final Uri chdUri) {
+        Uri tree = OutputFolder.get(this);
+        if (tree == null) {
+            String mediaPath = autoOutputMediaPath();
+            if (mediaPath != null) {
+                log("Folder output belum dipilih. Memakai folder otomatis: /sdcard/"
+                        + OutputFolder.mediaStoreRelativePath(mediaPath) + " (MediaStore)");
+                startExtractWithDest(chdUri, null, mediaPath);
+            } else {
+                log("Output otomatis butuh Android 10+. Pilih folder output dulu.");
+                pendingChdUri = chdUri;
+                openOutputPicker();
+            }
+        } else {
+            startExtractWithDest(chdUri, tree, null);
+        }
+    }
+
+    private void startExtractWithDest(final Uri chdUri, final Uri tree, final String mediaPath) {
+        final String chdName = OutputFolder.name(this, chdUri);
+        cancelRequested = false;
+        batchMode = false; progressBase = 0; progressSpan = 100; lastProgress = 0;
+        setConvertBusy(true, "Menyiapkan ekstrak: " + chdName);
+        log("Mulai ekstrak CHD di background...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    Uri dest = ChdExtractor.extract(
+                            MainActivity.this,
+                            chdUri,
+                            tree,
+                            mediaPath,
+                            new ChdConverter.Logger() {
+                                @Override
+                                public void log(String message) {
+                                    logAsync(message);
+                                    updateStatusFromLog(chdName, message);
+                                }
+                            },
+                            new ChdConverter.CancelToken() {
+                                @Override
+                                public boolean isCancelled() {
+                                    return cancelRequested;
+                                }
+                                @Override
+                                public void setProcess(Process process) {
+                                    activeProcess = process;
+                                }
+                            });
+                    logAsync("SELESAI EKSTRAK CHD.");
+                    autoDeleteUri(chdUri, dest);
+                    setStatusAsync("Ekstrak selesai: " + chdName);
+                } catch (ChdConverter.CancelledException e) {
+                    logAsync("EKSTRAK DIBATALKAN: " + e.getMessage());
+                    setStatusAsync("Ekstrak dibatalkan: " + chdName);
+                } catch (Throwable t) {
+                    logAsync("EKSTRAK GAGAL:\n" + throwableToString(t));
+                    setStatusAsync("Gagal ekstrak: " + chdName + " (lihat log)");
+                } finally {
+                    setBusyAsync(false);
+                }
+            }
+        }, "chd-extract").start();
+    }
+
+    private boolean hasExt(String name, String ext) {
+        if (name == null) return false;
+        String lower = name.toLowerCase(Locale.US).trim();
+        if (lower.endsWith(ext)) return true;
+        // MediaStore kadang menambah suffix duplikat: "game.iso (1)"
+        return lower.matches(".*\\" + ext + "\\s*\\(\\d+\\)\\s*$");
+    }
+
+    private boolean isLikelyDiscImage(String name) {
+        // PS2 CD bisa berupa .cue + .bin; DVD/ISO berupa .iso/.img.
+        return hasExt(name, ".iso") || hasExt(name, ".img") || hasExt(name, ".cue");
+    }
+
+    private boolean isCueName(String name) {
+        return hasExt(name, ".cue");
+    }
+
+    private boolean isIsoName(String name) {
+        return hasExt(name, ".iso");
+    }
+
+    private String joinNames(List<String> names) {
+        StringBuilder sb = new StringBuilder();
+        int limit = Math.min(names.size(), 5);
+        for (int i = 0; i < limit; i++) {
+            if (i > 0) sb.append(", ");
+            sb.append(names.get(i));
+        }
+        if (names.size() > limit) {
+            sb.append(", ...(").append(names.size() - limit).append(" lagi)");
+        }
+        return sb.toString();
+    }
+
+    private void startOplCopy(final List<Uri> isos) {
+        final Uri fixedTree = OutputFolder.get(this);
+        if (fixedTree == null) {
+            log("OPL tanpa folder tetap: file masuk ke /sdcard/Download/PS2CHD/CD atau DVD.");
+        }
+        cancelRequested = false;
+        setConvertBusy(true, "Menyiapkan salin OPL...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int success = 0;
+                int failed = 0;
+                final int total = isos.size();
+
+                for (int i = 0; i < total; i++) {
+                    if (cancelRequested) {
+                        logAsync("Salin OPL dibatalkan pada item " + (i + 1) + "/" + total);
+                        break;
+                    }
+                    Uri iso = isos.get(i);
+                    final String name = OutputFolder.name(MainActivity.this, iso);
+                    final int idx = i + 1;
+                    logAsync("OPL " + idx + "/" + total + ": " + name);
+                    setStatusAsync("OPL " + idx + "/" + total + " - " + name);
+                    beginBatchProgress(i, total);
+
+                    Uri tree = fixedTree;
+                    String mediaPath = tree == null ? autoOutputMediaPath() : null;
+                    if (tree == null && mediaPath == null) {
+                        failed++;
+                        logAsync("OPL " + idx + " dilewati: pilih folder output dulu "
+                                + "(output otomatis butuh Android 10+).");
+                        continue;
+                    }
+
+                    try {
+                        Uri dest = IsoCopier.copy(
+                                MainActivity.this,
+                                iso,
+                                tree,
+                                mediaPath,
+                                oplMediaType,
+                                oplRename,
+                                oplSplit,
+                                new ChdConverter.CancelToken() {
+                                    @Override
+                                    public boolean isCancelled() {
+                                        return cancelRequested;
+                                    }
+                                    @Override
+                                    public void setProcess(Process process) {
+                                        activeProcess = process;
+                                    }
+                                },
+                                new IsoCopier.Logger() {
+                                    @Override
+                                    public void log(String message) {
+                                        logAsync(message);
+                                        updateStatusFromLog(name, message);
+                                    }
+                                });
+                        success++;
+                        autoDeleteUri(iso, dest);
+                        completeCurrentProgress();
+                        logAsync("OPL " + idx + " SELESAI: " + name);
+                    } catch (ChdConverter.CancelledException e) {
+                        logAsync("OPL " + idx + " DIBATALKAN: " + name);
+                        break;
+                    } catch (Throwable t) {
+                        failed++;
+                        logAsync("OPL " + idx + " GAGAL: " + name + "\n" + throwableToString(t));
+                    }
+                }
+
+                final String summary = (cancelRequested ? "SALIN OPL DIBATALKAN: " : "SALIN OPL SELESAI: ")
+                        + success + " sukses, " + failed + " gagal.";
+                endBatchProgress();
+                final int done = (success + failed) * 100 / Math.max(1, total);
+                setProgressAsync(done);
+                logAsync(summary);
+                setStatusAsync(summary);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        Toast.makeText(MainActivity.this, summary, Toast.LENGTH_LONG).show();
+                    }
+                });
+                setBusyAsync(false);
+            }
+        }, "opl-copy").start();
+    }
+
+    private void startBatchConversion(final List<Uri> isos, final List<Uri> all) {
+        final Uri fixedTree = OutputFolder.get(this);
+        if (fixedTree != null) {
+            log("Batch memakai folder output tetap: "
+                    + OutputFolder.describe(this, fixedTree));
+        } else {
+            log("Batch tanpa folder tetap: tiap CHD masuk ke /sdcard/Download/PS2CHD.");
+        }
+
+        cancelRequested = false;
+        setConvertBusy(true, "Menyiapkan batch...");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                int success = 0;
+                int failed = 0;
+                final int total = isos.size();
+
+                for (int i = 0; i < total; i++) {
+                    if (cancelRequested) {
+                        logAsync("Batch dibatalkan pada item " + (i + 1) + "/" + total);
+                        break;
+                    }
+                    Uri iso = isos.get(i);
+                    String name = OutputFolder.name(MainActivity.this, iso);
+                    final int idx = i + 1;
+                    logAsync("Batch " + idx + "/" + total + ": " + name);
+                    setStatusAsync("Batch " + idx + "/" + total + " - " + name);
+                    beginBatchProgress(i, total);
+
+                    Uri tree = fixedTree;
+                    String mediaPath = tree == null ? autoOutputMediaPath() : null;
+                    if (tree == null && mediaPath == null) {
+                        failed++;
+                        logAsync("Batch " + idx + " dilewati: pilih folder output dulu "
+                                + "(output otomatis butuh Android 10+).");
+                        continue;
+                    }
+
+                    try {
+                        final ChdConverter.Logger batchLogger = new ChdConverter.Logger() {
+                            @Override
+                            public void log(String message) {
+                                logAsync(message);
+                                updateStatusFromLog("Batch " + idx + "/" + total, message);
+                            }
+                        };
+                        final ChdConverter.CancelToken batchToken = new ChdConverter.CancelToken() {
+                            @Override
+                            public boolean isCancelled() {
+                                return cancelRequested;
+                            }
+                            @Override
+                            public void setProcess(Process process) {
+                                activeProcess = process;
+                            }
+                        };
+                        Uri dest;
+                        if (isCueName(name)) {
+                            dest = ChdConverter.convertCue(
+                                    MainActivity.this,
+                                    iso,
+                                    all,
+                                    tree,
+                                    mediaPath,
+                                    verifyChd,
+                                    compressionPreset,
+                                    batchLogger,
+                                    batchToken);
+                        } else {
+                            dest = ChdConverter.convert(
+                                    MainActivity.this,
+                                    iso,
+                                    tree,
+                                    mediaPath,
+                                    chdMediaType,
+                                    verifyChd,
+                                    compressionPreset,
+                                    batchLogger,
+                                    batchToken);
+                        }
+                        success++;
+                        if (isCueName(name)) {
+                            autoDeleteUris(ChdConverter.cueSourceUris(
+                                    MainActivity.this, iso, all), dest);
+                        } else {
+                            autoDeleteUri(iso, dest);
+                        }
+                        completeCurrentProgress();
+                        logAsync("Batch " + idx + " SELESAI: " + name);
+                    } catch (ChdConverter.CancelledException e) {
+                        logAsync("Batch " + idx + " DIBATALKAN: " + name);
+                        break;
+                    } catch (Throwable t) {
+                        failed++;
+                        logAsync("Batch " + idx + " GAGAL: " + name + "\n"
+                                + throwableToString(t));
+                    }
+                }
+
+                final String summary = (cancelRequested ? "BATCH DIBATALKAN: " : "BATCH SELESAI: ")
+                        + success + " sukses, " + failed + " gagal.";
+                logAsync(summary);
+                endBatchProgress();
+                final int done = (success + failed) * 100 / Math.max(1, total);
+                setStatusAsync(summary);
+                runOnUiThread(new Runnable() {
+                    @Override
+                    public void run() {
+                        setProgressAsync(done);
+                        Toast.makeText(MainActivity.this, summary, Toast.LENGTH_LONG).show();
+                    }
+                });
+                setBusyAsync(false);
+            }
+        }, "chd-batch").start();
+    }
+
+    private void checkUsbDevices() {
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu proses yang sedang berjalan.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (usbManager == null) {
+            log("ERROR: UsbManager tidak tersedia.");
+            return;
+        }
+
+        HashMap<String, UsbDevice> deviceList;
+        try {
+            deviceList = usbManager.getDeviceList();
+        } catch (Throwable t) {
+            logThrowable("Gagal getDeviceList", t);
+            return;
+        }
+
+        log("Jumlah USB device terdeteksi: " + (deviceList == null ? 0 : deviceList.size()));
+        if (deviceList == null || deviceList.isEmpty()) {
+            log("Tidak ada USB device. Colokkan flashdisk lewat OTG.");
+            Toast.makeText(this, "Tidak ada USB device terdeteksi.", Toast.LENGTH_SHORT).show();
+            setConvertStatus("Tidak ada USB device terdeteksi.");
+            styleStatusState("error");
+            return;
+        }
+
+        final List<UsbDevice> candidates = new ArrayList<UsbDevice>();
+        for (Map.Entry<String, UsbDevice> entry : deviceList.entrySet()) {
+            UsbDevice device = entry.getValue();
+            if (device == null) continue;
+            boolean massStorage = isMassStorageDevice(device);
+            log("Device: key=" + entry.getKey()
+                    + ", VID=0x" + Integer.toHexString(device.getVendorId())
+                    + ", PID=0x" + Integer.toHexString(device.getProductId())
+                    + ", name=" + device.getDeviceName()
+                    + ", interfaces=" + device.getInterfaceCount()
+                    + (massStorage ? ", mass-storage" : ", bukan mass-storage"));
+            if (massStorage) candidates.add(device);
+        }
+
+        if (candidates.isEmpty()) {
+            log("Tidak ada device USB Mass Storage. Flashdisk mungkin belum siap.");
+            Toast.makeText(this, "Tidak ada flashdisk USB Mass Storage.", Toast.LENGTH_SHORT).show();
+            setConvertStatus("Tidak ada flashdisk USB Mass Storage terdeteksi.");
+            styleStatusState("error");
+            return;
+        }
+        if (candidates.size() == 1) {
+            connectOrRequest(candidates.get(0));
+            return;
+        }
+
+        String[] labels = new String[candidates.size()];
+        for (int i = 0; i < candidates.size(); i++) {
+            labels[i] = describeUsbDeviceShort(candidates.get(i));
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Pilih flashdisk")
+                .setItems(labels, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface dialog, int which) {
+                        connectOrRequest(candidates.get(which));
+                    }
+                })
+                .setNegativeButton("Batal", null)
+                .show();
+    }
+
+    private void connectOrRequest(UsbDevice device) {
+        if (device == null) return;
+        if (usbManager.hasPermission(device)) {
+            log("Izin sudah ada, langsung analisis.");
+            connectUsbAsync(device);
+        } else {
+            log("Izin belum ada, minta izin dari aksi Cek.");
+            usbAnalyzePending = true;
+            requestUsbReadPermission(device);
+        }
+    }
+
+    private UsbDevice findPermittedMassStorageDevice() {
+        if (usbManager == null) return null;
+        try {
+            HashMap<String, UsbDevice> list = usbManager.getDeviceList();
+            if (list == null) return null;
+            for (UsbDevice d : list.values()) {
+                if (d != null && usbManager.hasPermission(d) && isMassStorageDevice(d)) return d;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static boolean isMassStorageDevice(UsbDevice device) {
+        if (device == null) return false;
+        for (int i = 0; i < device.getInterfaceCount(); i++) {
+            UsbInterface intf = device.getInterface(i);
+            if (intf != null && intf.getInterfaceClass() == UsbConstants.USB_CLASS_MASS_STORAGE) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String describeUsbDeviceShort(UsbDevice device) {
+        if (device == null) return "USB ?";
+        String name = null;
+        try {
+            name = device.getProductName();
+        } catch (Throwable ignored) {
+        }
+        if (name == null || name.trim().length() == 0) {
+            name = "USB " + Integer.toHexString(device.getVendorId())
+                    + ":" + Integer.toHexString(device.getProductId());
+        }
+        return name + " [" + device.getDeviceName() + "]";
+    }
+
+    private void requestUsbReadPermission(final UsbDevice device) {
+        if (device == null || usbManager == null) return;
+        if (usbManager.hasPermission(device)) {
+            log("Izin USB sudah ada untuk " + device.getDeviceName());
+            setStatusAsync("Flashdisk siap. Klik Menu > Cek & Analisis USB.");
+            styleStatusState("ready");
+            return;
+        }
+        pendingPermissionDevice = device;
+        log("Minta izin baca USB untuk " + describeUsbDeviceShort(device) + "...");
+        setStatusAsync("Meminta izin USB...");
+        try {
+            Intent permissionIntent = new Intent(ACTION_USB_PERMISSION);
+            permissionIntent.setPackage(getPackageName());
+            PendingIntent pending = PendingIntent.getBroadcast(
+                    this,
+                    0,
+                    permissionIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            usbManager.requestPermission(device, pending);
+            log("requestPermission dipanggil.");
+        } catch (Throwable t) {
+            pendingPermissionDevice = null;
+            logThrowable("Gagal requestPermission", t);
+            setStatusAsync("Gagal meminta izin USB.");
+            styleStatusState("error");
+        }
+    }
+
+    private void connectUsbAsync(final UsbDevice device) {
+        setConvertBusy(true, "Mengecek USB...");
+        setCancelAvailable(false);
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                closeCurrentScsi();
+                logAsync("Membuka " + describeUsbDeviceShort(device) + "...");
+                UsbScsi scsi = null;
+                try {
+                    scsi = new UsbScsi(usbManager, device);
+                    currentScsi = scsi;
+                    logAsync("Terhubung: " + scsi.describe());
+                    logAsync("TEST UNIT READY: OK");
+
+                    setStatusAsync("Menganalisis USB...");
+                    final UsbAnalyzer.Result result = UsbAnalyzer.analyze(scsi, new UsbAnalyzer.Logger() {
+                        @Override
+                        public void log(String message) {
+                            logAsync(message);
+                        }
+                    });
+                    setBusyAsync(false);
+                    showUsbResultDialog("Hasil Analisis USB", result.summary, result.detail, result.hasWarning);
+                } catch (Throwable t) {
+                    if (scsi != null) {
+                        try {
+                            scsi.close();
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                    if (currentScsi == scsi) {
+                        currentScsi = null;
+                    }
+                    logAsync("Gagal connect USB:\n" + throwableToString(t));
+                    final String msg = "Gagal cek USB: " + (t.getMessage() == null ? t.toString() : t.getMessage());
+                    setBusyAsync(false);
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                            setConvertStatus(msg);
+                            styleStatusState("error");
+                        }
+                    });
+                }
+            }
+        }, "usb-connect").start();
+    }
+
+    private void closeCurrentScsi() {
+        UsbScsi scsi = currentScsi;
+        if (scsi == null) return;
+        currentScsi = null;
+        try {
+            scsi.close();
+            log("Koneksi USB ditutup.");
+        } catch (Throwable t) {
+            logThrowable("Gagal tutup koneksi USB", t);
+        }
+    }
+
+    private void copyLogToClipboard() {
+        try {
+            ClipboardManager clipboard =
+                    (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+            clipboard.setPrimaryClip(ClipData.newPlainText(
+                    "PS2 CHD Tool log", logText.toString()));
+            Toast.makeText(this, "Log disalin ke clipboard", Toast.LENGTH_SHORT).show();
+            log("Log disalin ke clipboard.");
+        } catch (Throwable t) {
+            logThrowable("Gagal salin log", t);
+            Toast.makeText(this, "Gagal salin log", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void startExfatFormat() {
+        final UsbScsi scsi = currentScsi;
+        if (scsi == null) { ensureUsbReadyForFormat(); return; }
+        final UsbScsi.BlockDevice device = scsi.asBlockDevice();
+        setConvertBusy(true, "Memformat exFAT...");
+        setCancelAvailable(false);
+        setPhaseAsync("Memformat exFAT");
+        log("Mulai format exFAT di background...");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    checkWriteProtectedOrThrow(scsi);
+                    byte[] upcase = UpcaseTable.DATA;
+                    logAsync("Upcase table dimuat: " + upcase.length + " byte");
+
+                    ExfatFormatter.format(device, upcase, new ExfatFormatter.Progress() {
+                        @Override
+                        public void log(String message) {
+                            logAsync(message);
+                        }
+                        @Override
+                        public void progress(int percent) {
+                            setProgressAsync(percent);
+                        }
+                    });
+                    try {
+                        scsi.flush();
+                    } catch (Throwable t) {
+                        logAsync("Peringatan: flush cache USB gagal: " + t);
+                    }
+                    logAsync("FORMAT EXFAT SELESAI. Memeriksa ulang flashdisk...");
+                    setPhaseAsync("Memeriksa ulang flashdisk");
+                    final UsbAnalyzer.Result result = UsbAnalyzer.analyze(scsi, new UsbAnalyzer.Logger() {
+                        @Override
+                        public void log(String message) { logAsync(message); }
+                    });
+                    setBusyAsync(false);
+                    showUsbResultDialog("Format exFAT Selesai", "Format exFAT selesai. " + result.summary, result.detail, result.hasWarning);
+                } catch (Throwable t) {
+                    logAsync("FORMAT GAGAL:\n" + throwableToString(t));
+                    setBusyAsync(false);
+                    final String msg = "Format exFAT gagal: " + (t.getMessage() == null ? t.toString() : t.getMessage());
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                            setConvertStatus(msg);
+                            styleStatusState("error");
+                        }
+                    });
+                }
+            }
+        }, "exfat-format").start();
+    }
+
+    private void startFat32Format() {
+        final UsbScsi scsi = currentScsi;
+        if (scsi == null) { ensureUsbReadyForFormat(); return; }
+        final UsbScsi.BlockDevice device = scsi.asBlockDevice();
+        setConvertBusy(true, "Memformat FAT32...");
+        setCancelAvailable(false);
+        setPhaseAsync("Memformat FAT32");
+        log("Mulai format FAT32 di background...");
+
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    checkWriteProtectedOrThrow(scsi);
+                    Fat32Formatter.format(device, new Fat32Formatter.Progress() {
+                        @Override
+                        public void log(String message) {
+                            logAsync(message);
+                        }
+                        @Override
+                        public void progress(int percent) {
+                            setProgressAsync(percent);
+                        }
+                    });
+                    try {
+                        scsi.flush();
+                    } catch (Throwable t) {
+                        logAsync("Peringatan: flush cache USB gagal: " + t);
+                    }
+                    logAsync("FORMAT FAT32 SELESAI. Memeriksa ulang flashdisk...");
+                    setPhaseAsync("Memeriksa ulang flashdisk");
+                    final UsbAnalyzer.Result result = UsbAnalyzer.analyze(scsi, new UsbAnalyzer.Logger() {
+                        @Override
+                        public void log(String message) { logAsync(message); }
+                    });
+                    setBusyAsync(false);
+                    showUsbResultDialog("Format FAT32 Selesai", "Format FAT32 selesai. " + result.summary, result.detail, result.hasWarning);
+                } catch (Throwable t) {
+                    logAsync("FORMAT GAGAL:\n" + throwableToString(t));
+                    setBusyAsync(false);
+                    final String msg = "Format FAT32 gagal: " + (t.getMessage() == null ? t.toString() : t.getMessage());
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                            setConvertStatus(msg);
+                            styleStatusState("error");
+                        }
+                    });
+                }
+            }
+        }, "fat32-format").start();
+    }
+
+    private void installCrashLogger() {
+        final Thread.UncaughtExceptionHandler previous =
+                Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread thread, Throwable ex) {
+                try {
+                    StringWriter sw = new StringWriter();
+                    ex.printStackTrace(new PrintWriter(sw));
+                    FileOutputStream fos = new FileOutputStream(crashFile, false);
+                    fos.write(("Thread: " + thread.getName() + "\n"
+                            + sw.toString()).getBytes("UTF-8"));
+                    fos.close();
+                } catch (Throwable ignored) {
+                }
+                if (previous != null) {
+                    previous.uncaughtException(thread, ex);
+                }
+                android.os.Process.killProcess(android.os.Process.myPid());
+            }
+        });
+
+        try {
+            if (crashFile.exists() && crashFile.length() > 0) {
+                BufferedReader reader = new BufferedReader(new FileReader(crashFile));
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line).append('\n');
+                }
+                reader.close();
+                log("CRASH SEBELUMNYA:\n" + sb);
+                crashFile.delete();
+            }
+        } catch (Throwable t) {
+            logThrowable("Gagal baca crash log", t);
+        }
+    }
+
+    private void logAsync(final String line) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                log(line);
+            }
+        });
+    }
+
+    private void setConvertBusy(boolean busy, String status) {
+        applyBusyState(busy);
+        setConvertStatus(status);
+    }
+
+    private void setCancelAvailable(boolean available) {
+        if (cancelButton != null) cancelButton.setEnabled(available);
+    }
+
+    private void setBusyAsync(final boolean busy) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (busy) {
+                    cancelPendingProgressHide();
+                    applyBusyState(true);
+                    return;
+                }
+                if (lastProgress >= 100 && !cancelRequested) {
+                    // Biarkan 100% terlihat sebentar sebelum bar disembunyikan.
+                    if (phaseView != null) phaseView.setText("Selesai");
+                    if (cancelButton != null) cancelButton.setEnabled(false);
+                    final Runnable hide = new Runnable() {
+                        @Override
+                        public void run() {
+                            pendingProgressHide = null;
+                            applyBusyState(false);
+                            restoreReadyStatusIfEmpty();
+                        }
+                    };
+                    cancelPendingProgressHide();
+                    pendingProgressHide = hide;
+                    if (progressRow != null) {
+                        progressRow.postDelayed(hide, 900);
+                    } else {
+                        hide.run();
+                    }
+                } else {
+                    cancelPendingProgressHide();
+                    applyBusyState(false);
+                    restoreReadyStatusIfEmpty();
+                }
+            }
+        });
+    }
+
+    private void cancelPendingProgressHide() {
+        if (pendingProgressHide != null && progressRow != null) {
+            progressRow.removeCallbacks(pendingProgressHide);
+        }
+        pendingProgressHide = null;
+    }
+
+    private void restoreReadyStatusIfEmpty() {
+        if (convertStatusView == null) return;
+        CharSequence t = convertStatusView.getText();
+        if (t == null || t.length() == 0) {
+            convertStatusView.setText(readyStatusText());
+            styleStatusState("ready");
+        }
+    }
+
+    private void applyBusyState(boolean busy) {
+        if (busy) {
+            cancelPendingProgressHide();
+            // Reset progres supaya operasi baru tidak "nyangkut" di 100%.
+            lastProgress = 0;
+            progressBase = 0;
+            progressSpan = 100;
+            batchMode = false;
+        }
+        try {
+            if (busy) {
+                getWindow().addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            } else {
+                getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            }
+        } catch (Throwable ignored) {
+        }
+        if (busy) {
+            acquireConversionWakeLock();
+        } else {
+            releaseConversionWakeLock();
+        }
+        if (cancelButton != null) cancelButton.setEnabled(busy);
+        if (primaryButton != null) primaryButton.setEnabled(!busy);
+        if (menuButton != null) {
+            menuButton.setEnabled(!busy);
+            menuButton.setAlpha(busy ? 0.4f : 1f);
+        }
+        if (emuTab != null) emuTab.setEnabled(!busy);
+        if (oplTab != null) oplTab.setEnabled(!busy);
+        if (extractTab != null) extractTab.setEnabled(!busy);
+        if (advancedToggle != null) advancedToggle.setEnabled(!busy);
+        if (changeDestView != null) {
+            changeDestView.setEnabled(!busy);
+            changeDestView.setAlpha(busy ? 0.4f : 1f);
+        }
+        setGroupEnabled(chdMediaGroup, !busy);
+        setGroupEnabled(oplMediaGroup, !busy);
+        if (progressRow != null) {
+            progressRow.setVisibility(busy ? View.VISIBLE : View.GONE);
+        }
+        if (busy) {
+            if (progressBar != null) progressBar.setProgress(0);
+            if (progressText != null) progressText.setText("0%");
+            if (phaseView != null) phaseView.setText("Memulai");
+            styleStatusState("busy");
+        } else {
+            cancelRequested = false;
+            if (phaseView != null) phaseView.setText("Menunggu");
+        }
+    }
+
+    private void setStatusAsync(final String status) {
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                setConvertStatus(status);
+            }
+        });
+    }
+
+    private void acquireConversionWakeLock() {
+        try {
+            if (conversionWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm == null) {
+                    return;
+                }
+                conversionWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,
+                        "ps2chdtool:convert");
+                conversionWakeLock.setReferenceCounted(false);
+            }
+            if (!conversionWakeLock.isHeld()) {
+                // Batas aman 12 jam; tetap dilepas saat operasi selesai.
+                conversionWakeLock.acquire(12L * 60L * 60L * 1000L);
+            }
+        } catch (Throwable t) {
+            log("WARNING: gagal memasang wake lock: " + t);
+        }
+    }
+
+    private void releaseConversionWakeLock() {
+        try {
+            if (conversionWakeLock != null && conversionWakeLock.isHeld()) {
+                conversionWakeLock.release();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void setConvertStatus(String status) {
+        if (convertStatusView == null) return;
+        convertStatusView.setText(status == null ? "" : status);
+        String s = status == null ? "" : status.toLowerCase(Locale.US);
+        if (statusIndicatesFailure(s)) {
+            styleStatusState("error");
+        } else if (s.contains("selesai") || s.contains("scan selesai")) {
+            styleStatusState("ok");
+        } else if (s.contains("siap")) {
+            styleStatusState("ready");
+        } else {
+            styleStatusState(isBusy() ? "busy" : "ready");
+        }
+    }
+
+    /**
+     * Cek apakah status benar-benar gagal. Ringkasan seperti
+     * "SELESAI: 1 sukses, 0 gagal." atau "Scan selesai: 0 area error"
+     * tidak boleh dianggap error.
+     */
+    private boolean statusIndicatesFailure(String s) {
+        if (s == null || s.length() == 0) {
+            return false;
+        }
+        // Frasa yang selalu berarti kegagalan.
+        if (s.contains("ditolak") || s.contains("dibatalkan")
+                || s.contains("tidak bisa") || s.contains("tidak ditemukan")
+                || s.contains("tidak cukup") || s.contains("tidak valid")
+                || s.contains("tidak terhubung") || s.contains("tidak ada")) {
+            return true;
+        }
+        // "gagal"/"error" hanya kegagalan bila tidak didahului angka 0.
+        return positiveOccurrences(s, "gagal") > 0
+                || positiveOccurrences(s, "error") > 0;
+    }
+
+    /**
+     * Hitung kemunculan kata yang didahului angka > 0. Kemunculan tanpa
+     * angka dianggap satu kegagalan (mis. "GAGAL konversi").
+     */
+    private int positiveOccurrences(String s, String word) {
+        int count = 0;
+        int from = 0;
+        int idx;
+        while ((idx = s.indexOf(word, from)) >= 0) {
+            // Cari angka terdekat sebelum kata (melewati spasi/kata seperti
+            // "area" pada "0 area error"), maksimal 24 karakter ke belakang.
+            int p = idx - 1;
+            int digitEnd = -1;
+            int limit = Math.max(0, idx - 24);
+            while (p >= limit) {
+                char c = s.charAt(p);
+                if (Character.isDigit(c)) {
+                    digitEnd = p;
+                    break;
+                }
+                if (!Character.isLetter(c) && c != ' ' && c != ',') {
+                    break;
+                }
+                p--;
+            }
+            if (digitEnd < 0) {
+                count++;
+            } else {
+                int start = digitEnd;
+                while (start - 1 >= 0 && Character.isDigit(s.charAt(start - 1))) {
+                    start--;
+                }
+                try {
+                    int value = Integer.parseInt(s.substring(start, digitEnd + 1));
+                    if (value > 0) {
+                        count++;
+                    }
+                } catch (Throwable t) {
+                    count++;
+                }
+            }
+            from = idx + word.length();
+        }
+        return count;
+    }
+
+    private void updateStatusFromLog(String fileName, String message) {
+        if (message == null) return;
+        String m = message.trim();
+        if (m.length() == 0) return;
+
+        if (m.startsWith("Ekstrak CHD:")) {
+            setPhaseAsync("Menyiapkan ekstrak");
+            setProgressRange(0, 10);
+        } else if (m.startsWith("Menyalin ISO ke cache:")) {
+            setPhaseAsync("Menyalin input");
+            setProgressRange(0, 20);
+        } else if (m.startsWith("Menyalin BIN")) {
+            setPhaseAsync("Menyalin input");
+            int[] ratio = parseRatio(m);
+            if (ratio != null) {
+                // Beberapa file BIN berbagi rentang 0-20% agar progres tidak
+                // mentok di file pertama.
+                int base = 20 * (ratio[0] - 1) / ratio[1];
+                int span = Math.max(1, 20 / ratio[1]);
+                setProgressRange(base, span);
+            } else {
+                setProgressRange(0, 20);
+            }
+        } else if (m.startsWith("Copy ISO:")) {
+            setPhaseAsync("Menyalin input");
+            // Di mode OPL tiap file memakai seluruh rentang item batch (0-100
+            // lokal), bukan hanya 0-20%.
+            setProgressRange(0, mode == MODE_OPL ? 100 : 20);
+        } else if (m.startsWith("Menjalankan: chdman") || m.startsWith("chdman>")) {
+            boolean extracting = m.contains("extract") || mode == MODE_EXTRACT;
+            // Ekstrak langsung ke FD tidak punya tahap salin hasil, jadi
+            // hampir seluruh bilah progres dipakai untuk proses chdman.
+            boolean directToDest = extracting && m.contains("output langsung ke tujuan");
+            setPhaseAsync(extracting ? "Mengekstrak CHD" : "Mengompres CHD");
+            setProgressRange(extracting ? 10 : 20, extracting ? (directToDest ? 85 : 70) : 60);
+        } else if (m.startsWith("Menyelesaikan penulisan")) {
+            setPhaseAsync("Menyimpan hasil");
+            setProgressRange(95, 5);
+            setStageProgressAsync(0);
+        } else if (m.startsWith("CHD diperiksa:")) {
+            setPhaseAsync("Memeriksa hasil");
+            setProgressRange(80, 0);
+            setStageProgressAsync(100);
+        } else if (m.startsWith("Verifikasi CHD:") || m.startsWith("verify>")) {
+            setPhaseAsync("Memverifikasi CHD");
+            setProgressRange(80, 15);
+        } else if (m.startsWith("Menyalin CHD:") || m.startsWith("Salin CHD:")
+                || m.startsWith("Copy CHD:")) {
+            setPhaseAsync("Menyimpan hasil");
+            if (mode == MODE_EXTRACT) {
+                setProgressRange(80, 20);
+            } else {
+                setProgressRange(95, 5);
+            }
+        } else if (m.startsWith("SALIN CHD SELESAI") || m.startsWith("SELESAI EKSTRAK")
+                || m.startsWith("HASIL AKHIR:") || m.startsWith("SALIN OPL SELESAI")) {
+            setPhaseAsync("Selesai");
+            setStageProgressAsync(100);
+        }
+
+        boolean isKey = m.startsWith("chdman>") || m.startsWith("verify>") || m.startsWith("Copy ISO:")
+                || m.startsWith("Salin CHD:") || m.startsWith("Menyalin ISO")
+                || m.startsWith("Menyalin BIN") || m.startsWith("Menyalin CHD")
+                || m.startsWith("Part ")
+                || m.startsWith("CUE:") || m.startsWith("Ekstrak CHD:") || m.startsWith("extract>")
+                || m.startsWith("Menjalankan: chdman") || m.startsWith("Verifikasi CHD")
+                || m.startsWith("Progres ekstrak") || m.startsWith("Masih mengekstrak")
+                || m.startsWith("Menyelesaikan penulisan");
+        if (isKey) {
+            String base = (fileName == null || fileName.length() == 0) ? m : (fileName + ": " + m);
+            final String status = base.length() > 80 ? base.substring(0, 77) + "..." : base;
+            setStatusAsync(status);
+        }
+
+        int percent = parsePercent(m);
+        if (percent >= 0) {
+            setStageProgressAsync(percent);
+        }
+    }
+
+    private int parsePercent(String s) {
+        int idx = s.indexOf('%');
+        if (idx <= 0) {
+            return -1;
+        }
+        int start = idx;
+        while (start > 0 && idx - start < 6) {
+            char c = s.charAt(start - 1);
+            if (Character.isDigit(c) || c == '.') {
+                start--;
+            } else {
+                break;
+            }
+        }
+        if (start == idx) {
+            return -1;
+        }
+        try {
+            float value = Float.parseFloat(s.substring(start, idx));
+            int rounded = Math.round(value);
+            return (rounded >= 0 && rounded <= 100) ? rounded : -1;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** Ambil rasio "i/n" dari log, mis. "Menyalin BIN 2/3: ...". */
+    private int[] parseRatio(String s) {
+        int slash = s.indexOf('/');
+        if (slash <= 0) return null;
+        int start = slash;
+        while (start > 0 && Character.isDigit(s.charAt(start - 1))) {
+            start--;
+        }
+        int end = slash + 1;
+        while (end < s.length() && Character.isDigit(s.charAt(end))) {
+            end++;
+        }
+        if (start == slash || end == slash + 1) return null;
+        try {
+            int index = Integer.parseInt(s.substring(start, slash));
+            int total = Integer.parseInt(s.substring(slash + 1, end));
+            if (index >= 1 && total >= 1 && index <= total) {
+                return new int[]{index, total};
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private void setPhaseAsync(final String phase) {        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                if (phaseView != null) phaseView.setText(phase);
+            }
+        });
+    }
+
+    private void beginBatchProgress(int index, int total) {
+        batchMode = total > 1;
+        batchBase = (index * 100) / Math.max(1, total);
+        int next = ((index + 1) * 100) / Math.max(1, total);
+        batchSpan = Math.max(1, next - batchBase);
+        progressBase = batchBase;
+        progressSpan = batchSpan;
+        lastProgress = batchBase;
+        setProgressAsync(batchBase);
+    }
+
+    private void endBatchProgress() {
+        batchMode = false;
+        batchBase = 0;
+        batchSpan = 100;
+        progressBase = 0;
+        progressSpan = 100;
+    }
+
+    private void setProgressRange(int base, int span) {
+        int b = Math.max(0, Math.min(100, base));
+        int sp = Math.max(0, Math.min(100 - b, span));
+        if (batchMode) {
+            progressBase = batchBase + (batchSpan * b / 100);
+            progressSpan = Math.max(0, (batchSpan * sp / 100));
+        } else {
+            progressBase = b;
+            progressSpan = sp;
+        }
+        if (lastProgress < progressBase) lastProgress = progressBase;
+        setProgressAsync(lastProgress);
+    }
+
+    /** Tandai item batch saat ini selesai (progres sampai batas item). */
+    private void completeCurrentProgress() {
+        setProgressRange(100, 0);
+    }
+
+    private void setProgressAsync(final int percent) {
+        final int p = Math.max(0, Math.min(100, percent));
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                int shown = p;
+                if (shown < lastProgress) shown = lastProgress;
+                if (shown > 100) shown = 100;
+                lastProgress = shown;
+                if (progressBar != null) progressBar.setProgress(shown);
+                if (progressText != null) progressText.setText(shown + "%");
+            }
+        });
+    }
+
+    private void setStageProgressAsync(int localPercent) {
+        int lp = Math.max(0, Math.min(100, localPercent));
+        int global = progressBase + (progressSpan * lp / 100);
+        setProgressAsync(global);
+    }
+
+    private String throwableToString(Throwable t) {
+        StringWriter sw = new StringWriter();
+        t.printStackTrace(new PrintWriter(sw));
+        return sw.toString();
+    }
+
+    private synchronized void log(String line) {
+        String stamped = "[" + timeFormat.format(new Date()) + "] " + line;
+        logText.append(stamped).append('\n');
+        if (logText.length() > 500000) {
+            logText.delete(0, 250000);
+        }
+        appendLogFile(stamped + "\n");
+    }
+
+    /**
+     * Simpan log ke file agar tetap ada setelah aplikasi ditutup/crash.
+     * File dirotasi sederhana: bila melebihi batas, mulai dari kosong lagi.
+     */
+    private void appendLogFile(String text) {
+        if (logFile == null) {
+            return;
+        }
+        try {
+            if (logStream == null) {
+                logStream = new FileOutputStream(logFile, true);
+            }
+            if (logFile.length() > MAX_LOG_FILE_BYTES) {
+                try {
+                    logStream.close();
+                } catch (Throwable ignored) {
+                }
+                logStream = null;
+                if (logFile.delete()) {
+                    logStream = new FileOutputStream(logFile, false);
+                }
+            }
+            if (logStream != null) {
+                logStream.write(text.getBytes("UTF-8"));
+                logStream.flush();
+            }
+        } catch (Throwable t) {
+            try {
+                if (logStream != null) {
+                    logStream.close();
+                }
+            } catch (Throwable ignored) {
+            }
+            logStream = null;
+        }
+    }
+
+    private synchronized void closeLogFile() {
+        try {
+            if (logStream != null) {
+                logStream.close();
+            }
+        } catch (Throwable ignored) {
+        }
+        logStream = null;
+    }
+
+    private void logThrowable(String label, Throwable t) {
+        StringWriter sw = new StringWriter();
+        t.printStackTrace(new PrintWriter(sw));
+        log(label + ":\n" + sw.toString());
+    }
+
+    /**
+     * Bersihkan sisa file sementara dari sesi lama agar cache tidak terus
+     * membengkak setelah crash / proses yang terputus.
+     */
+    private void cleanupStaleCache() {
+        try {
+            int removed = cleanupStaleCacheDir(getCacheDir());
+            removed += cleanupStaleCacheDir(getExternalCacheDir());
+            if (removed > 0) {
+                log("Cache sementara dibersihkan: " + removed + " item.");
+            }
+        } catch (Throwable t) {
+            log("Pembersihan cache dilewati: " + t);
+        }
+    }
+
+    private int cleanupStaleCacheDir(File cache) {
+        File[] files = cache == null ? null : cache.listFiles();
+        if (files == null) {
+            return 0;
+        }
+        long cutoff = System.currentTimeMillis() - 24L * 60L * 60L * 1000L;
+        int removed = 0;
+        for (File f : files) {
+            String name = f == null ? "" : f.getName();
+            boolean temp = name.contains(".input.")
+                    || name.contains(".chd.tmp.")
+                    || name.startsWith("cue-")
+                    || name.startsWith("extract-")
+                    || name.startsWith("extractcd-");
+            if (temp && f.lastModified() < cutoff && deleteRecursively(f)) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    private boolean deleteRecursively(File file) {
+        if (file == null || !file.exists()) {
+            return false;
+        }
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        return file.delete();
+    }
+}

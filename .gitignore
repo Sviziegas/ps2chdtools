@@ -1,0 +1,41 @@
+# Build outputs
+/build/
+/build-tmp/
+*.apk
+*.dex
+
+# Signing / secrets (do not publish)
+*.keystore
+*.jks
+*.pem
+*.p12
+*.keystore.properties
+keystore*
+local.properties
+
+# Large/vendor sources (keep repo source-only)
+mame-src/
+chdman-src/
+exfatprogs-*/
+/exfatprogs*.tar.gz
+/termux-chdman.zip
+
+# Bundled/prebuilt binaries
+/lib/
+/lib-unused-backup/
+android-sdk.jar
+*.so
+*.o
+*.a
+
+# Local test/scratch artifacts
+/relative.bin
+/relative.cue
+/relative.ext
+*.log
+
+# OS/editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.tmp
