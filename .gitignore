@@ -39,3 +39,8 @@ android-sdk.jar
 Thumbs.db
 *.swp
 *.tmp
+
+# Local release signing (personal)
+.release/
+release-keystore.*
+release.properties
