@@ -6,6 +6,7 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.provider.OpenableColumns;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.BufferedReader;
 import java.io.File;
@@ -390,6 +391,24 @@ public final class ChdConverter {
         } : cancelToken;
     }
 
+    /**
+     * Default 4 thread: ponsel sering melaporkan 8 core tetapi thermal
+     * throttling membuat 8 thread justru lebih lambat. User bisa memilih
+     * 2/4/8 lewat opsi lanjutan (0 = otomatis).
+     */
+    private static int configuredThreads(Context context) {
+        int configured = 0;
+        try {
+            configured = context.getSharedPreferences("ps2chdtool_settings",
+                    Context.MODE_PRIVATE).getInt("compressionThreads", 0);
+        } catch (Throwable ignored) {
+        }
+        int threads = configured > 0
+                ? configured
+                : Math.min(4, Runtime.getRuntime().availableProcessors());
+        return Math.max(1, Math.min(8, threads));
+    }
+
     private static void checkCacheSpace(Context context, long inputSize) throws IOException {
         long cacheAvail = context.getCacheDir().getUsableSpace();
         // Cache hanya perlu menampung salinan input + ruang awal untuk CHD.
@@ -476,7 +495,7 @@ public final class ChdConverter {
                 // Preset kecil memakai default chdman (LZMA + zlib + huff + flac).
                 logger.log("Kompresi kecil: default chdman (paling kecil, paling lambat)");
             }
-            int threads = Math.max(1, Math.min(8, Runtime.getRuntime().availableProcessors()));
+            int threads = configuredThreads(context);
             command.add("-np");
             command.add(String.valueOf(threads));
             logger.log("Compression threads: " + threads);
@@ -512,6 +531,7 @@ public final class ChdConverter {
             String line;
             boolean directInputFailed = false;
             long lastSpaceCheck = 0L;
+            ProcessLogThrottle throttle = new ProcessLogThrottle();
             try {
                 while ((line = reader.readLine()) != null) {
                     if (token.isCancelled()) {
@@ -537,7 +557,9 @@ public final class ChdConverter {
                             || cleaned.contains("Error parsing input file")) {
                         directInputFailed = true;
                     }
-                    logger.log("chdman> " + cleaned);
+                    if (throttle.shouldLog(cleaned, now)) {
+                        logger.log("chdman> " + cleaned);
+                    }
                 }
             } catch (CancelledException e) {
                 throw e;
@@ -623,7 +645,8 @@ public final class ChdConverter {
                 }
                 exportDoneAt = System.currentTimeMillis();
                 if (outputTree == null && mediaRelativePath != null) {
-                    dest = scanToMediaStore(context, directOut, mediaRelativePath, "application/octet-stream", logger);
+                    dest = scanToMediaStore(context, directOut, mediaRelativePath,
+                            OutputFolder.mimeFor(directOut.getName()), logger);
                 } else {
                     dest = Uri.fromFile(directOut);
                 }
@@ -978,32 +1001,37 @@ public final class ChdConverter {
 
     static void copyUriToFile(Context context, Uri uri, File out, String label,
                               Logger logger, CancelToken token) throws IOException {
-        long total = fileSize(context, uri);
-        InputStream in = context.getContentResolver().openInputStream(uri);
-        if (in == null) {
+        final long total = fileSize(context, uri);
+        InputStream rawIn = context.getContentResolver().openInputStream(uri);
+        if (rawIn == null) {
             throw new IOException("Gagal membuka " + uri);
         }
+        BufferedInputStream in = new BufferedInputStream(rawIn, 1024 * 1024);
         FileOutputStream fos = new FileOutputStream(out);
         BufferedOutputStream bos = new BufferedOutputStream(fos, 1024 * 1024);
-        long started = System.currentTimeMillis();
         long copied = 0;
-        long nextReport = Transfer.interval(total);
         try {
-            byte[] buf = new byte[1024 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                checkCancelled(token);
-                bos.write(buf, 0, n);
-                copied += n;
-                if (copied >= nextReport) {
-                    logger.log(Transfer.report(label, copied, total, started));
-                    nextReport = copied + Transfer.interval(total);
-                }
-            }
-            bos.flush();
+            final Logger l = logger;
+            final CancelToken t = token;
+            StreamCopy.Result r = StreamCopy.copy(in, bos, new byte[1024 * 1024], total,
+                    label,
+                    new StreamCopy.Logger() {
+                        @Override
+                        public void log(String message) {
+                            l.log(message);
+                        }
+                    },
+                    new StreamCopy.Cancel() {
+                        @Override
+                        public boolean isCancelled() {
+                            return t != null && t.isCancelled();
+                        }
+                    },
+                    "Konversi dibatalkan oleh user.");
+            copied = r.copied;
         } finally {
-            bos.close();
-            in.close();
+            try { bos.close(); } catch (Throwable ignored) {}
+            try { in.close(); } catch (Throwable ignored) {}
         }
         if (copied == 0) {
             throw new IOException("File kosong: " + uri);
@@ -1130,6 +1158,7 @@ public final class ChdConverter {
         token.setProcess(process);
         BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream()));
         String line;
+        ProcessLogThrottle throttle = new ProcessLogThrottle();
         try {
             while ((line = reader.readLine()) != null) {
                 if (token.isCancelled()) {
@@ -1137,7 +1166,8 @@ public final class ChdConverter {
                     throw new CancelledException("Verifikasi dibatalkan oleh user.");
                 }
                 String cleaned = line.replace('\r', ' ').trim();
-                if (cleaned.length() > 0) {
+                if (cleaned.length() > 0 && throttle.shouldLog(cleaned,
+                        System.currentTimeMillis())) {
                     logger.log("verify> " + cleaned);
                 }
             }
@@ -1243,22 +1273,27 @@ public final class ChdConverter {
             String candidate = attempt == 0
                     ? base + extension
                     : base + "_" + attempt + extension;
-            ContentValues values = new ContentValues();
-            values.put("_display_name", candidate);
-            values.put("mime_type", "application/octet-stream");
-            values.put("relative_path", storePath);
-            values.put("is_pending", 1);
-            try {
-                Uri uri = context.getContentResolver().insert(downloads, values);
-                if (uri == null) {
-                    throw new IOException("MediaStore insert mengembalikan URI kosong");
-                }
-                logger.log("File output dibuat (MediaStore): " + candidate);
-                return uri;
-            } catch (Throwable e) {
-                lastError = e;
-                if (attempt == 0) {
-                    logger.log("Detail MediaStore: " + e);
+            String[] mimes = new String[]{OutputFolder.mimeFor(candidate),
+                    "application/octet-stream"};
+            for (String mime : mimes) {
+                ContentValues values = new ContentValues();
+                values.put("_display_name", candidate);
+                values.put("mime_type", mime);
+                values.put("relative_path", storePath);
+                values.put("is_pending", 1);
+                try {
+                    Uri uri = context.getContentResolver().insert(downloads, values);
+                    if (uri == null) {
+                        throw new IOException("MediaStore insert mengembalikan URI kosong");
+                    }
+                    logger.log("File output dibuat (MediaStore): " + candidate
+                            + " (" + mime + ")");
+                    return uri;
+                } catch (Throwable e) {
+                    lastError = e;
+                    if (attempt == 0) {
+                        logger.log("Detail MediaStore: " + e);
+                    }
                 }
             }
         }
@@ -1350,7 +1385,7 @@ public final class ChdConverter {
         uri = resolveReadableUri(context, uri, displayName, logger);
         File dir = context.getCacheDir();
         File out = new File(dir, sanitize(stripDuplicateSuffix(displayName)) + ".input." + System.currentTimeMillis());
-        long total = fileSize(context, uri);
+        final long total = fileSize(context, uri);
 
         logger.log("Menyalin ISO ke cache: " + out.getAbsolutePath());
         if (total > 0) {
@@ -1360,42 +1395,43 @@ public final class ChdConverter {
             logger.log("Ukuran ISO tidak diketahui, menyalin saja.");
         }
 
-        InputStream in = null;
+        InputStream rawIn = null;
         try {
             if ("file".equals(uri.getScheme()) && uri.getPath() != null) {
-                in = new FileInputStream(new File(uri.getPath()));
+                rawIn = new FileInputStream(new File(uri.getPath()));
             } else {
-                in = context.getContentResolver().openInputStream(uri);
+                rawIn = context.getContentResolver().openInputStream(uri);
             }
         } catch (Throwable t) {
             throw new IOException("Gagal membuka ISO: " + t + " (uri=" + uri + ")", t);
         }
-        if (in == null) {
+        if (rawIn == null) {
             throw new IOException("Gagal membuka InputStream URI: " + uri);
         }
+        BufferedInputStream in = new BufferedInputStream(rawIn, 1024 * 1024);
         FileOutputStream fos = new FileOutputStream(out);
         BufferedOutputStream bos = new BufferedOutputStream(fos, 1024 * 1024);
-        long started = System.currentTimeMillis();
         try {
-            byte[] buf = new byte[1024 * 1024];
-            long copied = 0;
-            long nextReport = Transfer.interval(total);
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (token != null && token.isCancelled()) {
-                    throw new CancelledException("Konversi dibatalkan oleh user.");
-                }
-                bos.write(buf, 0, n);
-                copied += n;
-                if (copied >= nextReport) {
-                    logger.log(Transfer.report("Copy ISO: ", copied, total, started));
-                    nextReport = copied + Transfer.interval(total);
-                }
-            }
-            bos.flush();
+            final Logger l = logger;
+            final CancelToken tk = token;
+            StreamCopy.copy(in, bos, new byte[1024 * 1024], total,
+                    "Copy ISO: ",
+                    new StreamCopy.Logger() {
+                        @Override
+                        public void log(String message) {
+                            l.log(message);
+                        }
+                    },
+                    new StreamCopy.Cancel() {
+                        @Override
+                        public boolean isCancelled() {
+                            return tk != null && tk.isCancelled();
+                        }
+                    },
+                    "Konversi dibatalkan oleh user.");
         } finally {
-            bos.close();
-            in.close();
+            try { bos.close(); } catch (Throwable ignored) {}
+            try { in.close(); } catch (Throwable ignored) {}
         }
 
         if (out.length() == 0) {
@@ -1486,40 +1522,56 @@ public final class ChdConverter {
 
     static Uri scanToMediaStore(Context context, File file, String relativePath,
                                 String mime, Logger logger) {
+        final Uri[] scanned = new Uri[1];
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         try {
             android.media.MediaScannerConnection.scanFile(context,
-                    new String[]{file.getAbsolutePath()}, new String[]{mime}, null);
-            logger.log("MediaStore scan diminta: " + file.getName());
+                    new String[]{file.getAbsolutePath()}, new String[]{mime},
+                    new android.media.MediaScannerConnection.OnScanCompletedListener() {
+                        @Override
+                        public void onScanCompleted(String path, Uri uri) {
+                            scanned[0] = uri;
+                            latch.countDown();
+                        }
+                    });
+            // Tunggu sebentar agar URI MediaStore siap dipakai aplikasi lain.
+            latch.await(3, java.util.concurrent.TimeUnit.SECONDS);
+            logger.log("MediaStore scan diminta: " + file.getName()
+                    + (scanned[0] != null ? " -> " + scanned[0] : " (URI belum tersedia)"));
         } catch (Throwable t) {
             logger.log("MediaStore scan skipped: " + t);
         }
+        if (scanned[0] != null) return scanned[0];
         return Uri.fromFile(file);
     }
 
     private static void copyFileLocal(File src, File dst, Logger logger, CancelToken token) throws Exception {
-        FileInputStream in = null;
-        FileOutputStream out = null;
+        BufferedInputStream in = null;
+        BufferedOutputStream out = null;
+        FileOutputStream fos = null;
         try {
-            in = new FileInputStream(src);
-            out = new FileOutputStream(dst);
-            byte[] buf = new byte[1024 * 1024];
-            long total = src.length();
-            long done = 0;
-            long last = System.currentTimeMillis();
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (token != null && token.isCancelled()) throw new CancelledException("Dibatalkan.");
-                out.write(buf, 0, n);
-                done += n;
-                long now = System.currentTimeMillis();
-                if (now - last >= 3000) {
-                    int pct = total > 0 ? (int)(done * 100 / total) : 0;
-                    logger.log("Salin CHD: " + pct + "% (" + (done/(1024L*1024L)) + "/" + (total/(1024L*1024L)) + " MiB)");
-                    last = now;
-                }
-            }
-            out.flush();
-            try { out.getFD().sync(); } catch (Throwable ignored) {}
+            in = new BufferedInputStream(new FileInputStream(src), 1024 * 1024);
+            fos = new FileOutputStream(dst);
+            out = new BufferedOutputStream(fos, 1024 * 1024);
+            final long total = src.length();
+            final Logger l = logger;
+            final CancelToken tk = token;
+            StreamCopy.copy(in, out, new byte[1024 * 1024], total,
+                    "Salin CHD: ",
+                    new StreamCopy.Logger() {
+                        @Override
+                        public void log(String message) {
+                            l.log(message);
+                        }
+                    },
+                    new StreamCopy.Cancel() {
+                        @Override
+                        public boolean isCancelled() {
+                            return tk != null && tk.isCancelled();
+                        }
+                    },
+                    "Dibatalkan.");
+            try { fos.getFD().sync(); } catch (Throwable ignored) {}
         } finally {
             try { if (in != null) in.close(); } catch (Throwable ignored) {}
             try { if (out != null) out.close(); } catch (Throwable ignored) {}

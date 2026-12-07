@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+
+    <!--
+      Tema terang. Warna disamakan dengan palette di MainActivity.applyPalette().
+      Parent sengaja memakai Theme.DeviceDefault.* supaya widget dan dialog sistem
+      mengikuti gaya bawaan perangkat serta mode terang/gelap.
+    -->
+    <style name="AppTheme" parent="@android:style/Theme.DeviceDefault.Light">
+        <item name="android:windowActionBar">false</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowBackground">@color/app_bg</item>
+        <item name="android:colorBackground">@color/app_surface</item>
+        <item name="android:textColorPrimary">@color/app_text</item>
+        <item name="android:textColorSecondary">@color/app_muted</item>
+    </style>
+
+</resources>

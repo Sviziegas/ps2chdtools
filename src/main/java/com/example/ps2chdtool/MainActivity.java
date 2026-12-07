@@ -3,6 +3,7 @@ package com.example.ps2chdtool;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.PendingIntent;
+import android.content.ActivityNotFoundException;
 import android.content.BroadcastReceiver;
 import android.content.DialogInterface;
 import android.content.ClipData;
@@ -10,6 +11,8 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -22,10 +25,16 @@ import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.Gravity;
 import android.view.MenuItem;
 import android.view.View;
@@ -67,20 +76,82 @@ public class MainActivity extends Activity {
     private static final int MODE_OPL = 1;
     private static final int MODE_EXTRACT = 2;
 
-    private static final int COLOR_BG = Color.parseColor("#F5F7FB");
-    private static final int COLOR_SURFACE = Color.WHITE;
-    private static final int COLOR_SURFACE_ALT = Color.parseColor("#F0F4FA");
-    private static final int COLOR_PRIMARY = Color.parseColor("#2563EB");
-    private static final int COLOR_PRIMARY_DARK = Color.parseColor("#1D4ED8");
-    private static final int COLOR_TEXT = Color.parseColor("#1F2937");
-    private static final int COLOR_MUTED = Color.parseColor("#6B7280");
-    private static final int COLOR_BORDER = Color.parseColor("#DDE3EE");
-    private static final int COLOR_DANGER = Color.parseColor("#DC2626");
-    private static final int COLOR_DANGER_BG = Color.parseColor("#FEF2F2");
-    private static final int COLOR_SUCCESS = Color.parseColor("#059669");
+    private int COLOR_BG;
+    private int COLOR_SURFACE;
+    private int COLOR_SURFACE_ALT;
+    private int COLOR_PRIMARY;
+    private int COLOR_PRIMARY_DARK;
+    private int COLOR_TEXT;
+    private int COLOR_MUTED;
+    private int COLOR_BORDER;
+    private int COLOR_DANGER;
+    private int COLOR_DANGER_BG;
+    private int COLOR_SUCCESS;
+    private int COLOR_TAB_BG;
+    private int COLOR_DISABLED;
+    private int COLOR_DANGER_HOVER;
+    private int COLOR_STATUS_BUSY_BG;
+    private int COLOR_STATUS_BUSY_BORDER;
+    private int COLOR_STATUS_OK_BG;
+    private int COLOR_STATUS_OK_BORDER;
+    private int COLOR_STATUS_ERR_BORDER;
+    private boolean nightMode;
 
-    private StringBuffer logText;
-    private SimpleDateFormat timeFormat;    private TextView convertStatusView;
+    private final ThreadLocal<SimpleDateFormat> timeFormat =
+            new ThreadLocal<SimpleDateFormat>() {
+                @Override
+                protected SimpleDateFormat initialValue() {
+                    return new SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault());
+                }
+            };
+
+    private LogStore logStore;
+
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+    private final Object uiLock = new Object();
+    private boolean uiUpdateScheduled;
+    private String pendingStatus;
+    private String pendingPhase;
+    private int pendingProgress = -1;
+    private long lastUiApply;
+
+    private final Runnable uiApplyRunnable = new Runnable() {
+        @Override
+        public void run() {
+            String status;
+            String phase;
+            int progress;
+            synchronized (uiLock) {
+                status = pendingStatus;
+                pendingStatus = null;
+                phase = pendingPhase;
+                pendingPhase = null;
+                progress = pendingProgress;
+                pendingProgress = -1;
+                uiUpdateScheduled = false;
+                lastUiApply = SystemClock.uptimeMillis();
+            }
+            if (phase != null && phaseView != null) {
+                phaseView.setText(phase);
+            }
+            if (status != null) {
+                setConvertStatus(status);
+            }
+            if (progress >= 0) {
+                int shown = Math.max(progress, lastProgress);
+                shown = Math.max(0, Math.min(100, shown));
+                lastProgress = shown;
+                if (progressBar != null) {
+                    progressBar.setProgress(shown);
+                }
+                if (progressText != null) {
+                    progressText.setText(shown + "%");
+                }
+            }
+        }
+    };
+
+    private TextView convertStatusView;
     private TextView convertStatusTitleView;
     private Button cancelButton;
     private CheckBox autoDeleteBox;
@@ -92,7 +163,6 @@ public class MainActivity extends Activity {
     private TextView destView;
     private TextView destDetailView;
     private TextView changeDestView;
-    private TextView hintView;
     private RadioGroup chdMediaGroup;
     private RadioGroup oplMediaGroup;
     private CheckBox verifyBox;
@@ -113,6 +183,7 @@ public class MainActivity extends Activity {
     private int oplMediaType = 0; // 0 otomatis, 1 CD, 2 DVD (khusus PS2 / OPL)
     private boolean verifyChd = false;
     private int compressionPreset = ChdConverter.COMPRESS_FAST;
+    private int compressionThreads = 0; // 0 = otomatis (maks 4)
     private boolean oplRename = true;
     private boolean oplSplit = false;
     private boolean advancedOpen = false;
@@ -134,9 +205,7 @@ public class MainActivity extends Activity {
 
     private File crashFile;
     private Settings settings;
-    private File logFile;
-    private FileOutputStream logStream;
-    private static final long MAX_LOG_FILE_BYTES = 2L * 1024L * 1024L;
+    private Uri lastResultUri;
     private Uri pendingIsoUri;
     private List<Uri> pendingSelected;
     private boolean pickIsoAfterFolder;
@@ -157,7 +226,7 @@ public class MainActivity extends Activity {
                 pendingPermissionDevice = null;
                 usbAnalyzePending = false;
                 closeCurrentScsi();
-                setStatusAsync("USB dilepas.");
+                setStatusAsync("Perangkat USB dilepas.");
                 styleStatusState("ready");
                 return;
             }
@@ -170,7 +239,7 @@ public class MainActivity extends Activity {
                     }
                     if (isBusy()) {
                         log("Proses lain sedang berjalan; izin USB diminta saat menu USB dibuka.");
-                        setStatusAsync("USB terpasang. Buka menu USB setelah proses selesai.");
+                        setStatusAsync("Perangkat USB terdeteksi. Buka menu USB setelah proses saat ini selesai.");
                     } else {
                         requestUsbReadPermission(device);
                     }
@@ -206,21 +275,21 @@ public class MainActivity extends Activity {
             usbAnalyzePending = false;
             if (device != null && !hasPerm) {
                 log("Izin USB ditolak oleh user.");
-                setStatusAsync("Izin USB ditolak.");
+                setStatusAsync("Izin akses USB ditolak.");
             } else {
                 log("Izin USB/device tidak valid; coba Cek & Analisis USB lagi.");
-                setStatusAsync("Izin USB belum terdeteksi. Coba lagi.");
+                setStatusAsync("Izin USB belum terdeteksi. Silakan coba lagi.");
             }
             styleStatusState("error");
             return;
         }
-        setStatusAsync("Izin USB diberikan. Membaca flashdisk...");
+        setStatusAsync("Izin USB diberikan. Membaca perangkat...");
         styleStatusState("ready");
         if (usbAnalyzePending) {
             usbAnalyzePending = false;
             connectUsbAsync(device);
         } else {
-            setStatusAsync("Izin USB diberikan. Buka Menu > Cek & Analisis USB.");
+            setStatusAsync("Izin USB diberikan. Buka Menu > Cek & Analisis USB jika diperlukan.");
         }
     }
 
@@ -229,6 +298,10 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         settings = new Settings(this);
+        String savedResult = settings.getString("lastResultUri", null);
+        if (savedResult != null && savedResult.length() > 0) {
+            lastResultUri = Uri.parse(savedResult);
+        }
         verifyChd = settings.getBool("verifyChd", false);
         compressionPreset = settings.getInt("compressionPreset", ChdConverter.COMPRESS_FAST);
         if (compressionPreset < ChdConverter.COMPRESS_FAST
@@ -237,21 +310,22 @@ public class MainActivity extends Activity {
         }
         chdMediaType = Math.max(0, Math.min(2, settings.getInt("chdMediaType", 0)));
         oplMediaType = Math.max(0, Math.min(2, settings.getInt("oplMediaType", 0)));
+        compressionThreads = Math.max(0, Math.min(8,
+                settings.getInt("compressionThreads", 0)));
         oplRename = settings.getBool("oplRename", true);
         oplSplit = settings.getBool("oplSplit", false);
         mode = Math.max(0, Math.min(2, settings.getInt("mode", MODE_EMULATOR)));
         advancedOpen = settings.getBool("advancedOpen", false) && mode != MODE_EXTRACT;
 
-        timeFormat = new SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault());
-        logText = new StringBuffer();
-        logFile = new File(getFilesDir(), "ps2chdtool.log");
+        applyPalette();
+        logStore = new LogStore(new File(getFilesDir(), LogShareProvider.FILE_NAME));
         usbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
 
         crashFile = new File(getFilesDir(), "crash.txt");
         installCrashLogger();
-        cleanupStaleCache();
+        startCacheCleanupAsync();
 
-        log("=== PS2 CHD Tool v1.34 ===");
+        log("=== PS2 CHD Tool v1.49 ===");
         String abi = (Build.SUPPORTED_ABIS != null && Build.SUPPORTED_ABIS.length > 0)
                 ? Build.SUPPORTED_ABIS[0] : "unknown";
         log("Device: " + Build.MANUFACTURER + " " + Build.MODEL
@@ -282,6 +356,7 @@ public class MainActivity extends Activity {
             public void onClick(View v) { showOverflowMenu(v); }
         });
         menuButton = overflow;
+        overflow.setContentDescription("Menu aplikasi");
         overflow.setMinWidth(dp(72));
         overflow.setPadding(dp(14), dp(8), dp(14), dp(8));
 
@@ -320,14 +395,15 @@ public class MainActivity extends Activity {
         convertStatusTitleView.setTypeface(Typeface.DEFAULT_BOLD);
         convertStatusTitleView.setTextColor(COLOR_MUTED);
         convertStatusView = new TextView(this);
-        convertStatusView.setText("Siap.");
-        convertStatusView.setTextSize(15);
+        convertStatusView.setText("Pilih mode, lalu mulai proses.");
+        convertStatusView.setTextSize(13);
         convertStatusView.setTextColor(COLOR_TEXT);
         convertStatusView.setPadding(0, dp(4), 0, 0);
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setMax(100);
         progressBar.setProgress(0);
+        progressBar.setContentDescription("Progres proses");
         progressText = mutedText("0%");
         progressText.setPadding(dp(10), 0, 0, 0);
         progressText.setMinWidth(dp(44));
@@ -422,7 +498,7 @@ public class MainActivity extends Activity {
                         .show();
             }
         });
-        TextView autoDeleteHint = mutedText("Hanya setelah hasil terverifikasi ada. Berlaku semua mode.");
+        TextView autoDeleteHint = mutedText("Sumber hanya dihapus setelah hasil berhasil dibuat dan terverifikasi.");
         autoDeleteHint.setPadding(0, 0, 0, dp(2));
         LinearLayout.LayoutParams autoDeleteLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
@@ -443,15 +519,13 @@ public class MainActivity extends Activity {
             }
         });
 
-        TextView destTitle = sectionTitle("Folder tujuan");
+        TextView destTitle = sectionTitle("Lokasi penyimpanan");
         destView = new TextView(this);
         destView.setText(outputStatusText());
         destView.setTextSize(13);
         destView.setTextColor(COLOR_TEXT);
         destDetailView = mutedText(outputDetailText());
         destDetailView.setPadding(0, dp(2), 0, 0);
-        hintView = mutedText("");
-        hintView.setPadding(0, dp(4), 0, 0);
 
         changeDestView = secondaryButton("Ganti", new View.OnClickListener() {
             @Override
@@ -477,7 +551,6 @@ public class MainActivity extends Activity {
 
         destCard = card();
         destCard.addView(destTop);
-        destCard.addView(hintView);
 
         advancedToggle = linkText(
                 advancedOpen ? "Sembunyikan opsi lanjutan" : "Tampilkan opsi lanjutan",
@@ -589,6 +662,39 @@ public class MainActivity extends Activity {
             }
         });
         emuOptionsPanel.addView(compressGroup);
+
+        emuOptionsPanel.addView(sectionTitle("Thread kompresi"));
+        RadioGroup threadGroup = new RadioGroup(this);
+        threadGroup.setOrientation(RadioGroup.HORIZONTAL);
+        int[] threadValues = {0, 2, 4, 8};
+        String[] threadLabels = {"Otomatis", "2", "4", "8"};
+        for (int i = 0; i < threadValues.length; i++) {
+            RadioButton rb = new RadioButton(this);
+            rb.setText(threadLabels[i]);
+            rb.setId(1201 + i);
+            rb.setTag(threadValues[i]);
+            styleChoice(rb);
+            threadGroup.addView(rb);
+            if (compressionThreads == threadValues[i]) {
+                rb.setChecked(true);
+            }
+        }
+        threadGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            @Override
+            public void onCheckedChanged(RadioGroup group, int checkedId) {
+                View checked = group.findViewById(checkedId);
+                if (checked == null || !(checked.getTag() instanceof Integer)) {
+                    return;
+                }
+                compressionThreads = (Integer) checked.getTag();
+                settings.setInt("compressionThreads", compressionThreads);
+                log("Thread kompresi: " + (compressionThreads == 0
+                        ? "otomatis (maks 4)" : String.valueOf(compressionThreads)));
+            }
+        });
+        emuOptionsPanel.addView(threadGroup);
+        emuOptionsPanel.addView(mutedText("Otomatis memakai maksimal 4 thread. "
+                + "Turunkan bila ponsel panas atau lambat."));
         advancedPanel.addView(emuOptionsPanel);
 
         oplOptionsPanel = card();
@@ -695,6 +801,7 @@ public class MainActivity extends Activity {
 
         setMode(mode);
         setContentView(rootScroll);
+        applySystemBars();
 
         IntentFilter usbFilter = new IntentFilter(ACTION_USB_PERMISSION);
         usbFilter.addAction(UsbManager.ACTION_USB_DEVICE_ATTACHED);
@@ -711,6 +818,15 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        cancelPendingProgressHide();
+        cancelRequested = true;
+        Process p = activeProcess;
+        if (p != null) {
+            try {
+                p.destroy();
+            } catch (Throwable ignored) {
+            }
+        }
         try {
             unregisterReceiver(usbPermissionReceiver);
         } catch (Throwable t) {
@@ -719,8 +835,75 @@ public class MainActivity extends Activity {
         pendingPermissionDevice = null;
         closeCurrentScsi();
         releaseConversionWakeLock();
+        ConversionKeepAliveService.stop(this);
+        uiHandler.removeCallbacks(uiApplyRunnable);
         closeLogFile();
         super.onDestroy();
+    }
+
+    private void applyPalette() {
+        int uiMode = getResources().getConfiguration().uiMode
+                & Configuration.UI_MODE_NIGHT_MASK;
+        nightMode = uiMode == Configuration.UI_MODE_NIGHT_YES;
+        if (nightMode) {
+            COLOR_BG = Color.parseColor("#0F172A");
+            COLOR_SURFACE = Color.parseColor("#1E293B");
+            COLOR_SURFACE_ALT = Color.parseColor("#263449");
+            COLOR_PRIMARY = Color.parseColor("#3B82F6");
+            COLOR_PRIMARY_DARK = Color.parseColor("#2563EB");
+            COLOR_TEXT = Color.parseColor("#E5E7EB");
+            COLOR_MUTED = Color.parseColor("#94A3B8");
+            COLOR_BORDER = Color.parseColor("#334155");
+            COLOR_DANGER = Color.parseColor("#F87171");
+            COLOR_DANGER_BG = Color.parseColor("#3F1D1D");
+            COLOR_SUCCESS = Color.parseColor("#34D399");
+            COLOR_TAB_BG = Color.parseColor("#334155");
+            COLOR_DISABLED = Color.parseColor("#334155");
+            COLOR_DANGER_HOVER = Color.parseColor("#4C2626");
+            COLOR_STATUS_BUSY_BG = Color.parseColor("#172554");
+            COLOR_STATUS_BUSY_BORDER = Color.parseColor("#1E40AF");
+            COLOR_STATUS_OK_BG = Color.parseColor("#052E2B");
+            COLOR_STATUS_OK_BORDER = Color.parseColor("#047857");
+            COLOR_STATUS_ERR_BORDER = Color.parseColor("#7F1D1D");
+        } else {
+            COLOR_BG = Color.parseColor("#F5F7FB");
+            COLOR_SURFACE = Color.WHITE;
+            COLOR_SURFACE_ALT = Color.parseColor("#F0F4FA");
+            COLOR_PRIMARY = Color.parseColor("#2563EB");
+            COLOR_PRIMARY_DARK = Color.parseColor("#1D4ED8");
+            COLOR_TEXT = Color.parseColor("#1F2937");
+            COLOR_MUTED = Color.parseColor("#6B7280");
+            COLOR_BORDER = Color.parseColor("#DDE3EE");
+            COLOR_DANGER = Color.parseColor("#DC2626");
+            COLOR_DANGER_BG = Color.parseColor("#FEF2F2");
+            COLOR_SUCCESS = Color.parseColor("#059669");
+            COLOR_TAB_BG = Color.parseColor("#E5ECF8");
+            COLOR_DISABLED = Color.parseColor("#E5E7EB");
+            COLOR_DANGER_HOVER = Color.parseColor("#FEE2E2");
+            COLOR_STATUS_BUSY_BG = Color.parseColor("#EFF6FF");
+            COLOR_STATUS_BUSY_BORDER = Color.parseColor("#BFDBFE");
+            COLOR_STATUS_OK_BG = Color.parseColor("#ECFDF5");
+            COLOR_STATUS_OK_BORDER = Color.parseColor("#A7F3D0");
+            COLOR_STATUS_ERR_BORDER = Color.parseColor("#FECACA");
+        }
+    }
+
+    private void applySystemBars() {
+        try {
+            getWindow().setStatusBarColor(COLOR_BG);
+            getWindow().setNavigationBarColor(COLOR_BG);
+            int flags = 0;
+            if (!nightMode) {
+                if (Build.VERSION.SDK_INT >= 23) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                }
+                if (Build.VERSION.SDK_INT >= 26) {
+                    flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+                }
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        } catch (Throwable ignored) {
+        }
     }
 
     private Button button(String text, View.OnClickListener listener) {
@@ -757,7 +940,7 @@ public class MainActivity extends Activity {
     private Button dangerButton(String text, View.OnClickListener listener) {
         Button b = button(text, listener);
         b.setTextColor(COLOR_DANGER);
-        b.setBackground(makeButtonBackground(COLOR_DANGER_BG, Color.parseColor("#FEE2E2"), dp(12)));
+        b.setBackground(makeButtonBackground(COLOR_DANGER_BG, COLOR_DANGER_HOVER, dp(12)));
         b.setPadding(dp(12), dp(8), dp(12), dp(8));
         return b;
     }
@@ -838,7 +1021,7 @@ public class MainActivity extends Activity {
         Button b = button(text, listener);
         b.setTextSize(13);
         b.setPadding(dp(8), dp(10), dp(8), dp(10));
-        b.setBackground(makeButtonBackground(Color.TRANSPARENT, Color.parseColor("#E5ECF8"), dp(10)));
+        b.setBackground(makeButtonBackground(Color.TRANSPARENT, COLOR_TAB_BG, dp(10)));
         return b;
     }
 
@@ -858,7 +1041,7 @@ public class MainActivity extends Activity {
         p.setColor(pressed);
         p.setCornerRadius(radius);
         GradientDrawable dis = new GradientDrawable();
-        dis.setColor(Color.parseColor("#E5E7EB"));
+        dis.setColor(COLOR_DISABLED);
         dis.setCornerRadius(radius);
         StateListDrawable s = new StateListDrawable();
         s.addState(new int[]{-android.R.attr.state_enabled}, dis);
@@ -901,15 +1084,6 @@ public class MainActivity extends Activity {
         if (destView != null) {
             updateOutputStatus();
         }
-        if (hintView != null) {
-            if (emu) {
-                hintView.setText("Hasil: .chd");
-            } else if (opl) {
-                hintView.setText("Hasil: ISO ke CD/ atau DVD/");
-            } else {
-                hintView.setText("Hasil: ISO atau BIN+CUE");
-            }
-        }
         if (convertStatusView != null && !isBusy()) {
             convertStatusView.setText(readyStatusText());
             styleStatusState("ready");
@@ -923,14 +1097,24 @@ public class MainActivity extends Activity {
     private void styleTab(Button b, boolean selected) {
         if (b == null) return;
         b.setBackground(makeButtonBackground(selected ? COLOR_PRIMARY : Color.TRANSPARENT,
-                selected ? COLOR_PRIMARY_DARK : Color.parseColor("#E5ECF8"), dp(10)));
+                selected ? COLOR_PRIMARY_DARK : COLOR_TAB_BG, dp(10)));
         b.setTextColor(selected ? Color.WHITE : COLOR_TEXT);
     }
 
     private String readyStatusText() {
-        if (mode == MODE_EMULATOR) return "Siap. Pilih ISO/CUE.";
-        if (mode == MODE_OPL) return "Siap. Pilih ISO.";
-        return "Siap. Pilih CHD.";
+        if (mode == MODE_EMULATOR) {
+            return "ISO / CUE+BIN → CHD";
+        }
+        if (mode == MODE_OPL) {
+            return "ISO → USB / folder";
+        }
+        return "CHD → ISO / CUE+BIN";
+    }
+
+    private String modeActionTitle() {
+        if (mode == MODE_EMULATOR) return "Kompres";
+        if (mode == MODE_OPL) return "Salin";
+        return "Ekstrak";
     }
 
     private String mediaTypeName(int type) {
@@ -950,22 +1134,23 @@ public class MainActivity extends Activity {
         int title = COLOR_MUTED;
         String label = "Status";
         if ("busy".equals(state)) {
-            bg = Color.parseColor("#EFF6FF");
-            stroke = Color.parseColor("#BFDBFE");
+            bg = COLOR_STATUS_BUSY_BG;
+            stroke = COLOR_STATUS_BUSY_BORDER;
             title = COLOR_PRIMARY;
             label = "Sedang berjalan";
         } else if ("ok".equals(state)) {
-            bg = Color.parseColor("#ECFDF5");
-            stroke = Color.parseColor("#A7F3D0");
+            bg = COLOR_STATUS_OK_BG;
+            stroke = COLOR_STATUS_OK_BORDER;
             title = COLOR_SUCCESS;
             label = "Selesai";
         } else if ("error".equals(state)) {
             bg = COLOR_DANGER_BG;
-            stroke = Color.parseColor("#FECACA");
+            stroke = COLOR_STATUS_ERR_BORDER;
             title = COLOR_DANGER;
             label = "Perlu perhatian";
         } else if ("ready".equals(state)) {
-            label = "Siap";
+            title = COLOR_TEXT;
+            label = modeActionTitle();
         }
         statusCard.setBackground(makeCardBackground(bg, stroke, dp(16)));
         convertStatusTitleView.setText(label);
@@ -989,23 +1174,37 @@ public class MainActivity extends Activity {
     private void showOverflowMenu(View anchor) {
         boolean idle = !isBusy();
         boolean connected = currentScsi != null;
+        boolean canFolder = lastResultUri != null || OutputFolder.get(this) != null
+                || Build.VERSION.SDK_INT >= 29;
+        boolean canAnalyze = idle;
+        boolean canUsb = idle && connected;
+        boolean canForget = idle && OutputFolder.get(this) != null;
 
         PopupMenu menu = new PopupMenu(this, anchor);
-        MenuItem analyzeItem = menu.getMenu().add(0, 1, 0, "Cek & Analisis USB");
-        MenuItem scanItem = menu.getMenu().add(0, 5, 1, "Scan baca USB (read-only)");
-        MenuItem exfatItem = menu.getMenu().add(0, 2, 2, "Format exFAT");
-        MenuItem fat32Item = menu.getMenu().add(0, 3, 3, "Format FAT32");
-        MenuItem disconnectItem = menu.getMenu().add(0, 6, 4, "Putuskan koneksi USB");
-        menu.getMenu().add(0, 4, 5, "Lihat Log");
-        MenuItem forgetDestItem = menu.getMenu().add(0, 8, 6, "Lupakan folder tujuan");
-        menu.getMenu().add(0, 7, 7, "Panduan");
+        MenuItem folderItem = menu.getMenu().add(0, 13, 0,
+                menuTitle("Buka folder hasil", canFolder));
+        MenuItem analyzeItem = menu.getMenu().add(0, 1, 1,
+                menuTitle("Cek & Analisis USB", canAnalyze));
+        MenuItem scanItem = menu.getMenu().add(0, 5, 2,
+                menuTitle("Scan baca USB (read-only)", canUsb));
+        MenuItem exfatItem = menu.getMenu().add(0, 2, 3,
+                menuTitle("Format exFAT", canUsb));
+        MenuItem fat32Item = menu.getMenu().add(0, 3, 4,
+                menuTitle("Format FAT32", canUsb));
+        MenuItem disconnectItem = menu.getMenu().add(0, 6, 5,
+                menuTitle("Putuskan koneksi USB", canUsb));
+        menu.getMenu().add(0, 4, 6, "Lihat Log");
+        MenuItem forgetDestItem = menu.getMenu().add(0, 8, 7,
+                menuTitle("Lupakan folder tujuan", canForget));
+        menu.getMenu().add(0, 7, 8, "Panduan");
 
-        analyzeItem.setEnabled(idle);
-        scanItem.setEnabled(idle && connected);
-        exfatItem.setEnabled(idle && connected);
-        fat32Item.setEnabled(idle && connected);
-        disconnectItem.setEnabled(idle && connected);
-        forgetDestItem.setEnabled(idle && OutputFolder.get(this) != null);
+        folderItem.setEnabled(canFolder);
+        analyzeItem.setEnabled(canAnalyze);
+        scanItem.setEnabled(canUsb);
+        exfatItem.setEnabled(canUsb);
+        fat32Item.setEnabled(canUsb);
+        disconnectItem.setEnabled(canUsb);
+        forgetDestItem.setEnabled(canForget);
 
         menu.setOnMenuItemClickListener(new PopupMenu.OnMenuItemClickListener() {
             @Override
@@ -1036,6 +1235,9 @@ public class MainActivity extends Activity {
                     case 8:
                         forgetOutputFolder();
                         return true;
+                    case 13:
+                        openLastResultFolder();
+                        return true;
                     default:
                         return false;
                 }
@@ -1044,16 +1246,47 @@ public class MainActivity extends Activity {
         menu.show();
     }
 
+    /** Judul menu diredupkan saat item tidak tersedia, karena PopupMenu tidak melakukannya. */
+    private CharSequence menuTitle(String text, boolean enabled) {
+        if (enabled) {
+            return text;
+        }
+        SpannableString span = new SpannableString(text);
+        span.setSpan(new ForegroundColorSpan(COLOR_MUTED), 0, text.length(),
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return span;
+    }
+
     private void showHelpDialog() {
-        String guide = "Emulator: ISO/CUE → CHD\n"
-                + "PS2 / OPL: ISO → CD/ atau DVD/\n"
-                + "Ekstrak: CHD → ISO / BIN+CUE\n\n"
-                + "Default: /sdcard/Download/PS2CHD\n"
-                + "Folder pilihan disimpan selama izin masih berlaku.\n"
-                + "Opsi Hapus sumber otomatis berlaku untuk semua mode.";
+        String guide = "1. Kompres — ISO / CUE+BIN → CHD\n"
+                + "Mengubah game menjadi satu file CHD yang lebih kecil, cocok untuk\n"
+                + "emulator (PCSX2, AetherSX2, dll). Atur jenis media Otomatis/CD/DVD,\n"
+                + "kompresi Cepat/Seimbang/Kecil, dan verifikasi bila diperlukan.\n\n"
+                + "2. Salin — ISO → USB / folder\n"
+                + "Menyalin ISO ke folder OPL di flashdisk USB atau folder pilihan.\n"
+                + "Opsi lanjutan: rename GAMEID.Judul.iso dan pecah file ≥4 GiB\n"
+                + "agar aman di FAT32.\n\n"
+                + "3. Ekstrak — CHD → ISO / CUE+BIN\n"
+                + "Mengembalikan CHD menjadi ISO, atau BIN+CUE bila diperlukan untuk\n"
+                + "diedit atau dipindah.\n\n"
+                + "Berkas CUE: .cue wajib disertai .bin dengan nama sesuai isi .cue,\n"
+                + "di folder yang sama — atau pilih keduanya sekaligus.\n\n"
+                + "Lokasi hasil: /sdcard/Download/PS2CHD (bisa diganti di \"Lokasi\n"
+                + "penyimpanan\"). Setelah selesai, buka lewat Menu → Buka folder hasil.\n\n"
+                + "Hapus sumber otomatis: file asli dihapus hanya setelah hasil jadi\n"
+                + "dan terverifikasi. Tidak bisa dibatalkan — pastikan ada salinan.";
+        TextView tv = new TextView(this);
+        tv.setText(guide);
+        tv.setTextSize(14);
+        tv.setTextColor(COLOR_TEXT);
+        tv.setTextIsSelectable(true);
+        int pad = dp(16);
+        tv.setPadding(pad, dp(8), pad, dp(8));
+        ScrollView sv = new ScrollView(this);
+        sv.addView(tv);
         new AlertDialog.Builder(this)
                 .setTitle("Panduan")
-                .setMessage(guide)
+                .setView(sv)
                 .setPositiveButton("Tutup", null)
                 .show();
     }
@@ -1373,32 +1606,115 @@ public class MainActivity extends Activity {
     }
 
     private void showLogDialog() {
+        String text = logTextSnapshot();
         TextView tv = new TextView(this);
-        tv.setText(logText.length() == 0 ? "(kosong)" : logText.toString());
+        tv.setText(text.length() == 0 ? "(kosong)" : text);
         tv.setTextSize(11);
+        tv.setTextColor(COLOR_TEXT);
         tv.setTextIsSelectable(true);
-        int pad = dp(12);
+        tv.setLineSpacing(0f, 1.15f);
+        int pad = dp(10);
         tv.setPadding(pad, pad, pad, pad);
-        ScrollView sv = new ScrollView(this);
+        final ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
         sv.addView(tv);
-        new AlertDialog.Builder(this)
-                .setTitle("Log")
-                .setView(sv)
-                .setPositiveButton("Salin", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        copyLogToClipboard();
-                    }
-                })
-                .setNeutralButton("Hapus", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface dialog, int which) {
-                        logText.setLength(0);
-                        log("Log dihapus.");
-                    }
-                })
-                .setNegativeButton("Tutup", null)
-                .show();
+
+        int bodyHeight = Math.max(dp(160),
+                (int) (getResources().getDisplayMetrics().heightPixels * 0.50f));
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, bodyHeight));
+
+        final AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Log (terakhir)")
+                .setView(body)
+                .create();
+
+        TextView share = logTextButton("Bagikan", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+                shareLog();
+            }
+        });
+        TextView copy = logTextButton("Salin", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+                copyLogToClipboard();
+            }
+        });
+        TextView clear = logTextButton("Hapus", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+                clearLog();
+            }
+        });
+        clear.setTextColor(COLOR_DANGER);
+        TextView close = logTextButton("Tutup", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                dialog.dismiss();
+            }
+        });
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setOrientation(LinearLayout.HORIZONTAL);
+        addLogAction(actions, share, false);
+        addLogAction(actions, copy, false);
+        addLogAction(actions, clear, false);
+        addLogAction(actions, close, true);
+        body.addView(actions, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        dialog.show();
+        sv.post(new Runnable() {
+            @Override
+            public void run() {
+                sv.fullScroll(View.FOCUS_DOWN);
+            }
+        });
+    }
+
+    private TextView logTextButton(String text, View.OnClickListener listener) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(12);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(COLOR_PRIMARY);
+        tv.setGravity(Gravity.CENTER);
+        tv.setSingleLine(true);
+        tv.setPadding(dp(4), dp(10), dp(4), dp(10));
+        tv.setOnClickListener(listener);
+        return tv;
+    }
+
+    private void addLogAction(LinearLayout row, View action, boolean last) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        lp.topMargin = dp(4);
+        if (!last) {
+            lp.rightMargin = dp(4);
+        }
+        row.addView(action, lp);
+    }
+
+    private String logTextSnapshot() {
+        if (logStore == null) {
+            return "";
+        }
+        List<String> lines = logStore.snapshot();
+        StringBuilder sb = new StringBuilder();
+        for (String line : lines) {
+            if (sb.length() + line.length() > 300000) {
+                break;
+            }
+            sb.append(line).append('\n');
+        }
+        return sb.toString();
     }
 
     private int dp(int value) {
@@ -1751,6 +2067,10 @@ public class MainActivity extends Activity {
 
     private void startChdConversion(final Uri iso, Uri treeOverride,
                                     final String mediaRelativePath) {
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu hingga proses saat ini selesai.", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final Uri tree = treeOverride == null ? OutputFolder.get(this) : treeOverride;
         if (tree == null && mediaRelativePath == null) {
             log("Folder output tidak valid. Pilih folder output dulu.");
@@ -1796,6 +2116,7 @@ public class MainActivity extends Activity {
                                     activeProcess = process;
                                 }
                             });
+                    setLastResultAsync(dest);
                     logAsync("SELESAI: " + srcName + " -> CHD tersimpan di folder tujuan.");
                     autoDeleteUri(iso, dest);
                     setStatusAsync("Selesai: " + srcName);
@@ -1815,6 +2136,10 @@ public class MainActivity extends Activity {
     private void startCueConversion(final Uri cue, final List<Uri> selected,
                                     Uri treeOverride,
                                     final String mediaRelativePath) {
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu hingga proses saat ini selesai.", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final Uri tree = treeOverride == null ? OutputFolder.get(this) : treeOverride;
         if (tree == null && mediaRelativePath == null) {
             log("Folder output tidak valid. Pilih folder output dulu.");
@@ -1859,6 +2184,7 @@ public class MainActivity extends Activity {
                                     activeProcess = process;
                                 }
                             });
+                    setLastResultAsync(dest);
                     logAsync("SELESAI: CUE/BIN -> CHD tersimpan di folder tujuan.");
                     autoDeleteUris(ChdConverter.cueSourceUris(
                             MainActivity.this, cue, selected), dest);
@@ -1925,6 +2251,10 @@ public class MainActivity extends Activity {
     }
 
     private void startExtractWithDest(final Uri chdUri, final Uri tree, final String mediaPath) {
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu hingga proses saat ini selesai.", Toast.LENGTH_SHORT).show();
+            return;
+        }
         final String chdName = OutputFolder.name(this, chdUri);
         cancelRequested = false;
         batchMode = false; progressBase = 0; progressSpan = 100; lastProgress = 0;
@@ -1956,6 +2286,7 @@ public class MainActivity extends Activity {
                                     activeProcess = process;
                                 }
                             });
+                    setLastResultAsync(dest);
                     logAsync("SELESAI EKSTRAK CHD.");
                     autoDeleteUri(chdUri, dest);
                     setStatusAsync("Ekstrak selesai: " + chdName);
@@ -2006,85 +2337,106 @@ public class MainActivity extends Activity {
         return sb.toString();
     }
 
-    private void startOplCopy(final List<Uri> isos) {
-        final Uri fixedTree = OutputFolder.get(this);
-        if (fixedTree == null) {
-            log("OPL tanpa folder tetap: file masuk ke /sdcard/Download/PS2CHD/CD atau DVD.");
+    private static IsoCopier.Logger forwardIsoLogger(final ChdConverter.Logger logger) {
+        return new IsoCopier.Logger() {
+            @Override
+            public void log(String message) {
+                logger.log(message);
+            }
+        };
+    }
+
+    private interface BatchAction {
+        Uri run(Uri item, String name, int index, int total,
+                Uri tree, String mediaPath,
+                ChdConverter.Logger logger, ChdConverter.CancelToken token) throws Exception;
+
+        void afterSuccess(Uri item, String name, Uri dest);
+    }
+
+    /**
+     * Runner batch bersama untuk salin OPL dan konversi CHD. Menangani
+     * pembatalan, progres per item, ringkasan, dan pembersihan state busy.
+     */
+    private void runBatch(final List<Uri> items, final Uri fixedTree,
+                          final String tag, final String threadName,
+                          final BatchAction action) {
+        if (isBusy()) {
+            Toast.makeText(this, "Tunggu hingga proses saat ini selesai.", Toast.LENGTH_SHORT).show();
+            return;
         }
         cancelRequested = false;
-        setConvertBusy(true, "Menyiapkan salin OPL...");
+        setConvertBusy(true, "Menyiapkan " + tag.toLowerCase(Locale.US) + "...");
         new Thread(new Runnable() {
             @Override
             public void run() {
                 int success = 0;
                 int failed = 0;
-                final int total = isos.size();
+                final int total = items.size();
 
                 for (int i = 0; i < total; i++) {
                     if (cancelRequested) {
-                        logAsync("Salin OPL dibatalkan pada item " + (i + 1) + "/" + total);
+                        logAsync(tag + " dibatalkan pada item " + (i + 1) + "/" + total);
                         break;
                     }
-                    Uri iso = isos.get(i);
-                    final String name = OutputFolder.name(MainActivity.this, iso);
+                    Uri item = items.get(i);
+                    final String name = OutputFolder.name(MainActivity.this, item);
                     final int idx = i + 1;
-                    logAsync("OPL " + idx + "/" + total + ": " + name);
-                    setStatusAsync("OPL " + idx + "/" + total + " - " + name);
+                    logAsync(tag + " " + idx + "/" + total + ": " + name);
+                    setStatusAsync(tag + " " + idx + "/" + total + " - " + name);
                     beginBatchProgress(i, total);
 
                     Uri tree = fixedTree;
                     String mediaPath = tree == null ? autoOutputMediaPath() : null;
                     if (tree == null && mediaPath == null) {
                         failed++;
-                        logAsync("OPL " + idx + " dilewati: pilih folder output dulu "
+                        logAsync(tag + " " + idx + " dilewati: pilih folder output dulu "
                                 + "(output otomatis butuh Android 10+).");
                         continue;
                     }
 
                     try {
-                        Uri dest = IsoCopier.copy(
-                                MainActivity.this,
-                                iso,
-                                tree,
-                                mediaPath,
-                                oplMediaType,
-                                oplRename,
-                                oplSplit,
-                                new ChdConverter.CancelToken() {
-                                    @Override
-                                    public boolean isCancelled() {
-                                        return cancelRequested;
-                                    }
-                                    @Override
-                                    public void setProcess(Process process) {
-                                        activeProcess = process;
-                                    }
-                                },
-                                new IsoCopier.Logger() {
-                                    @Override
-                                    public void log(String message) {
-                                        logAsync(message);
-                                        updateStatusFromLog(name, message);
-                                    }
-                                });
+                        ChdConverter.Logger logger = new ChdConverter.Logger() {
+                            @Override
+                            public void log(String message) {
+                                logAsync(message);
+                                updateStatusFromLog(tag + " " + idx + "/" + total, message);
+                            }
+                        };
+                        ChdConverter.CancelToken token = new ChdConverter.CancelToken() {
+                            @Override
+                            public boolean isCancelled() {
+                                return cancelRequested;
+                            }
+                            @Override
+                            public void setProcess(Process process) {
+                                activeProcess = process;
+                            }
+                        };
+                        Uri dest = action.run(item, name, idx, total, tree, mediaPath,
+                                logger, token);
                         success++;
-                        autoDeleteUri(iso, dest);
+                        if (dest != null) {
+                            setLastResultAsync(dest);
+                            action.afterSuccess(item, name, dest);
+                        }
                         completeCurrentProgress();
-                        logAsync("OPL " + idx + " SELESAI: " + name);
+                        logAsync(tag + " " + idx + " SELESAI: " + name);
                     } catch (ChdConverter.CancelledException e) {
-                        logAsync("OPL " + idx + " DIBATALKAN: " + name);
+                        logAsync(tag + " " + idx + " DIBATALKAN: " + name);
                         break;
                     } catch (Throwable t) {
                         failed++;
-                        logAsync("OPL " + idx + " GAGAL: " + name + "\n" + throwableToString(t));
+                        logAsync(tag + " " + idx + " GAGAL: " + name + "\n"
+                                + throwableToString(t));
                     }
                 }
 
-                final String summary = (cancelRequested ? "SALIN OPL DIBATALKAN: " : "SALIN OPL SELESAI: ")
+                final String summary = (cancelRequested
+                        ? tag + " DIBATALKAN: " : tag + " SELESAI: ")
                         + success + " sukses, " + failed + " gagal.";
                 endBatchProgress();
-                final int done = (success + failed) * 100 / Math.max(1, total);
-                setProgressAsync(done);
+                setProgressAsync((success + failed) * 100 / Math.max(1, total));
                 logAsync(summary);
                 setStatusAsync(summary);
                 runOnUiThread(new Runnable() {
@@ -2095,7 +2447,37 @@ public class MainActivity extends Activity {
                 });
                 setBusyAsync(false);
             }
-        }, "opl-copy").start();
+        }, threadName).start();
+    }
+
+    private void startOplCopy(final List<Uri> isos) {
+        final Uri fixedTree = OutputFolder.get(this);
+        if (fixedTree == null) {
+            log("OPL tanpa folder tetap: file masuk ke /sdcard/Download/PS2CHD/CD atau DVD.");
+        }
+        runBatch(isos, fixedTree, "OPL", "opl-copy", new BatchAction() {
+            @Override
+            public Uri run(Uri item, String name, int index, int total,
+                           Uri tree, String mediaPath,
+                           ChdConverter.Logger logger, ChdConverter.CancelToken token)
+                    throws Exception {
+                return IsoCopier.copy(
+                        MainActivity.this,
+                        item,
+                        tree,
+                        mediaPath,
+                        oplMediaType,
+                        oplRename,
+                        oplSplit,
+                        token,
+                        forwardIsoLogger(logger));
+            }
+
+            @Override
+            public void afterSuccess(Uri item, String name, Uri dest) {
+                autoDeleteUri(item, dest);
+            }
+        });
     }
 
     private void startBatchConversion(final List<Uri> isos, final List<Uri> all) {
@@ -2106,114 +2488,46 @@ public class MainActivity extends Activity {
         } else {
             log("Batch tanpa folder tetap: tiap CHD masuk ke /sdcard/Download/PS2CHD.");
         }
-
-        cancelRequested = false;
-        setConvertBusy(true, "Menyiapkan batch...");
-        new Thread(new Runnable() {
+        runBatch(isos, fixedTree, "Batch", "chd-batch", new BatchAction() {
             @Override
-            public void run() {
-                int success = 0;
-                int failed = 0;
-                final int total = isos.size();
-
-                for (int i = 0; i < total; i++) {
-                    if (cancelRequested) {
-                        logAsync("Batch dibatalkan pada item " + (i + 1) + "/" + total);
-                        break;
-                    }
-                    Uri iso = isos.get(i);
-                    String name = OutputFolder.name(MainActivity.this, iso);
-                    final int idx = i + 1;
-                    logAsync("Batch " + idx + "/" + total + ": " + name);
-                    setStatusAsync("Batch " + idx + "/" + total + " - " + name);
-                    beginBatchProgress(i, total);
-
-                    Uri tree = fixedTree;
-                    String mediaPath = tree == null ? autoOutputMediaPath() : null;
-                    if (tree == null && mediaPath == null) {
-                        failed++;
-                        logAsync("Batch " + idx + " dilewati: pilih folder output dulu "
-                                + "(output otomatis butuh Android 10+).");
-                        continue;
-                    }
-
-                    try {
-                        final ChdConverter.Logger batchLogger = new ChdConverter.Logger() {
-                            @Override
-                            public void log(String message) {
-                                logAsync(message);
-                                updateStatusFromLog("Batch " + idx + "/" + total, message);
-                            }
-                        };
-                        final ChdConverter.CancelToken batchToken = new ChdConverter.CancelToken() {
-                            @Override
-                            public boolean isCancelled() {
-                                return cancelRequested;
-                            }
-                            @Override
-                            public void setProcess(Process process) {
-                                activeProcess = process;
-                            }
-                        };
-                        Uri dest;
-                        if (isCueName(name)) {
-                            dest = ChdConverter.convertCue(
-                                    MainActivity.this,
-                                    iso,
-                                    all,
-                                    tree,
-                                    mediaPath,
-                                    verifyChd,
-                                    compressionPreset,
-                                    batchLogger,
-                                    batchToken);
-                        } else {
-                            dest = ChdConverter.convert(
-                                    MainActivity.this,
-                                    iso,
-                                    tree,
-                                    mediaPath,
-                                    chdMediaType,
-                                    verifyChd,
-                                    compressionPreset,
-                                    batchLogger,
-                                    batchToken);
-                        }
-                        success++;
-                        if (isCueName(name)) {
-                            autoDeleteUris(ChdConverter.cueSourceUris(
-                                    MainActivity.this, iso, all), dest);
-                        } else {
-                            autoDeleteUri(iso, dest);
-                        }
-                        completeCurrentProgress();
-                        logAsync("Batch " + idx + " SELESAI: " + name);
-                    } catch (ChdConverter.CancelledException e) {
-                        logAsync("Batch " + idx + " DIBATALKAN: " + name);
-                        break;
-                    } catch (Throwable t) {
-                        failed++;
-                        logAsync("Batch " + idx + " GAGAL: " + name + "\n"
-                                + throwableToString(t));
-                    }
+            public Uri run(Uri item, String name, int index, int total,
+                           Uri tree, String mediaPath,
+                           ChdConverter.Logger logger, ChdConverter.CancelToken token)
+                    throws Exception {
+                if (isCueName(name)) {
+                    return ChdConverter.convertCue(
+                            MainActivity.this,
+                            item,
+                            all,
+                            tree,
+                            mediaPath,
+                            verifyChd,
+                            compressionPreset,
+                            logger,
+                            token);
                 }
-
-                final String summary = (cancelRequested ? "BATCH DIBATALKAN: " : "BATCH SELESAI: ")
-                        + success + " sukses, " + failed + " gagal.";
-                logAsync(summary);
-                endBatchProgress();
-                final int done = (success + failed) * 100 / Math.max(1, total);
-                setStatusAsync(summary);
-                runOnUiThread(new Runnable() {
-                    @Override
-                    public void run() {
-                        setProgressAsync(done);
-                        Toast.makeText(MainActivity.this, summary, Toast.LENGTH_LONG).show();
-                    }
-                });
-                setBusyAsync(false);
+                return ChdConverter.convert(
+                        MainActivity.this,
+                        item,
+                        tree,
+                        mediaPath,
+                        chdMediaType,
+                        verifyChd,
+                        compressionPreset,
+                        logger,
+                        token);
             }
-        }, "chd-batch").start();
+
+            @Override
+            public void afterSuccess(Uri item, String name, Uri dest) {
+                if (isCueName(name)) {
+                    autoDeleteUris(ChdConverter.cueSourceUris(
+                            MainActivity.this, item, all), dest);
+                } else {
+                    autoDeleteUri(item, dest);
+                }
+            }
+        });
     }
 
     private void checkUsbDevices() {
@@ -2428,15 +2742,109 @@ public class MainActivity extends Activity {
 
     private void copyLogToClipboard() {
         try {
+            String text = logTextSnapshot();
+            // Batasi agar tidak melewati batas Binder clipboard.
+            if (text.length() > 60000) {
+                text = text.substring(text.length() - 60000);
+            }
             ClipboardManager clipboard =
                     (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             clipboard.setPrimaryClip(ClipData.newPlainText(
-                    "PS2 CHD Tool log", logText.toString()));
-            Toast.makeText(this, "Log disalin ke clipboard", Toast.LENGTH_SHORT).show();
-            log("Log disalin ke clipboard.");
+                    "PS2 CHD Tool log", text));
+            Toast.makeText(this, "Log terakhir disalin ke clipboard", Toast.LENGTH_SHORT).show();
+            log("Log disalin ke clipboard (maks 60.000 karakter terakhir).");
         } catch (Throwable t) {
             logThrowable("Gagal salin log", t);
             Toast.makeText(this, "Gagal salin log", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void shareLog() {
+        try {
+            if (logStore != null) {
+                logStore.flushNow();
+            }
+            Intent send = new Intent(Intent.ACTION_SEND);
+            send.setType("text/plain");
+            send.putExtra(Intent.EXTRA_STREAM, LogShareProvider.CONTENT_URI);
+            send.putExtra(Intent.EXTRA_SUBJECT, "PS2 CHD Tool log");
+            send.setClipData(ClipData.newRawUri("log", LogShareProvider.CONTENT_URI));
+            send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(Intent.createChooser(send, "Bagikan log"));
+        } catch (Throwable t) {
+            logThrowable("Gagal bagikan log", t);
+            copyLogToClipboard();
+        }
+    }
+
+    private void clearLog() {
+        if (logStore != null) {
+            logStore.clear();
+            Toast.makeText(this, "Log dihapus.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** Catat file hasil terakhir sebagai cadangan saat membuka folder output. */
+    private void setLastResultAsync(final Uri uri) {
+        if (uri == null) {
+            return;
+        }
+        runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                lastResultUri = uri;
+                if (settings != null) {
+                    settings.setString("lastResultUri", uri.toString());
+                }
+            }
+        });
+    }
+
+    private void openLastResultFolder() {
+        // Utamakan folder output yang dipilih user. Jika belum ada, pakai
+        // folder otomatis /sdcard/Download/PS2CHD. Folder induk file hasil
+        // hanya fallback terakhir.
+        Uri folder = null;
+        Uri tree = OutputFolder.get(this);
+        if (tree != null) {
+            folder = OutputFolder.folderUri(this, tree);
+        }
+        if (folder == null) {
+            String relative = autoOutputMediaPath();
+            if (relative != null) {
+                folder = OutputFolder.folderUriForRelative(relative);
+            }
+        }
+        if (folder == null && lastResultUri != null) {
+            folder = OutputFolder.folderUri(this, lastResultUri);
+        }
+        if (folder == null) {
+            Toast.makeText(this, "Folder output belum tersedia. "
+                    + "Pilih folder output atau selesaikan satu proses dulu.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        Intent view = new Intent(Intent.ACTION_VIEW)
+                .setDataAndType(folder, "vnd.android.document/directory");
+        try {
+            log("Membuka folder output: " + folder);
+            try {
+                // Folder pilihan user punya izin persistable, jadi aman diberi grant.
+                startActivity(new Intent(view)
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+            } catch (SecurityException se) {
+                // Folder otomatis (Download/PS2CHD) dibuat tanpa izin SAF. Jangan
+                // beri grant karena app tidak berhak; file manager bawaan
+                // (DocumentsUI) tetap bisa membukanya.
+                log("Izin URI tidak ada, membuka lewat file manager bawaan.");
+                startActivity(view);
+            }
+        } catch (ActivityNotFoundException e) {
+            Toast.makeText(this, "Tidak ada file manager yang bisa membuka folder.",
+                    Toast.LENGTH_SHORT).show();
+        } catch (Throwable t) {
+            logThrowable("Gagal membuka folder hasil", t);
+            Toast.makeText(this, "Gagal membuka folder hasil.", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -2566,6 +2974,9 @@ public class MainActivity extends Activity {
                     fos.close();
                 } catch (Throwable ignored) {
                 }
+                if (logStore != null) {
+                    logStore.flushNow();
+                }
                 if (previous != null) {
                     previous.uncaughtException(thread, ex);
                 }
@@ -2590,18 +3001,33 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * Nama lama dipertahankan agar pemanggil tidak perlu diubah, tetapi log
+     * sekarang ditulis di background dan tidak lagi memposting Runnable ke UI.
+     */
     private void logAsync(final String line) {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                log(line);
-            }
-        });
+        log(line);
     }
 
     private void setConvertBusy(boolean busy, String status) {
+        if (busy) {
+            ensureNotificationPermission();
+        }
         applyBusyState(busy);
         setConvertStatus(status);
+    }
+
+    private void ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT < 33) {
+            return;
+        }
+        try {
+            String permission = "android.permission.POST_NOTIFICATIONS";
+            if (checkSelfPermission(permission) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{permission}, 9);
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private void setCancelAvailable(boolean available) {
@@ -2707,19 +3133,34 @@ public class MainActivity extends Activity {
             if (progressText != null) progressText.setText("0%");
             if (phaseView != null) phaseView.setText("Memulai");
             styleStatusState("busy");
+            ConversionKeepAliveService.start(this, "Proses berjalan...");
         } else {
             cancelRequested = false;
             if (phaseView != null) phaseView.setText("Menunggu");
+            ConversionKeepAliveService.stop(this);
         }
     }
 
     private void setStatusAsync(final String status) {
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                setConvertStatus(status);
+        synchronized (uiLock) {
+            pendingStatus = status;
+        }
+        scheduleUiUpdate();
+    }
+
+    private void scheduleUiUpdate() {
+        long delay = 0L;
+        synchronized (uiLock) {
+            if (uiUpdateScheduled) {
+                return;
             }
-        });
+            uiUpdateScheduled = true;
+            long since = SystemClock.uptimeMillis() - lastUiApply;
+            if (since >= 0 && since < 50L) {
+                delay = 50L - since;
+            }
+        }
+        uiHandler.postDelayed(uiApplyRunnable, delay);
     }
 
     private void acquireConversionWakeLock() {
@@ -2754,6 +3195,9 @@ public class MainActivity extends Activity {
     private void setConvertStatus(String status) {
         if (convertStatusView == null) return;
         convertStatusView.setText(status == null ? "" : status);
+        if (isBusy()) {
+            ConversionKeepAliveService.update(this, status);
+        }
         String s = status == null ? "" : status.toLowerCase(Locale.US);
         if (statusIndicatesFailure(s)) {
             styleStatusState("error");
@@ -2846,7 +3290,7 @@ public class MainActivity extends Activity {
             setProgressRange(0, 20);
         } else if (m.startsWith("Menyalin BIN")) {
             setPhaseAsync("Menyalin input");
-            int[] ratio = parseRatio(m);
+            int[] ratio = LogProgress.parseRatio(m);
             if (ratio != null) {
                 // Beberapa file BIN berbagi rentang 0-20% agar progres tidak
                 // mentok di file pertama.
@@ -2907,68 +3351,17 @@ public class MainActivity extends Activity {
             setStatusAsync(status);
         }
 
-        int percent = parsePercent(m);
+        int percent = LogProgress.parsePercent(m);
         if (percent >= 0) {
             setStageProgressAsync(percent);
         }
     }
 
-    private int parsePercent(String s) {
-        int idx = s.indexOf('%');
-        if (idx <= 0) {
-            return -1;
+    private void setPhaseAsync(final String phase) {
+        synchronized (uiLock) {
+            pendingPhase = phase;
         }
-        int start = idx;
-        while (start > 0 && idx - start < 6) {
-            char c = s.charAt(start - 1);
-            if (Character.isDigit(c) || c == '.') {
-                start--;
-            } else {
-                break;
-            }
-        }
-        if (start == idx) {
-            return -1;
-        }
-        try {
-            float value = Float.parseFloat(s.substring(start, idx));
-            int rounded = Math.round(value);
-            return (rounded >= 0 && rounded <= 100) ? rounded : -1;
-        } catch (Throwable t) {
-            return -1;
-        }
-    }
-
-    /** Ambil rasio "i/n" dari log, mis. "Menyalin BIN 2/3: ...". */
-    private int[] parseRatio(String s) {
-        int slash = s.indexOf('/');
-        if (slash <= 0) return null;
-        int start = slash;
-        while (start > 0 && Character.isDigit(s.charAt(start - 1))) {
-            start--;
-        }
-        int end = slash + 1;
-        while (end < s.length() && Character.isDigit(s.charAt(end))) {
-            end++;
-        }
-        if (start == slash || end == slash + 1) return null;
-        try {
-            int index = Integer.parseInt(s.substring(start, slash));
-            int total = Integer.parseInt(s.substring(slash + 1, end));
-            if (index >= 1 && total >= 1 && index <= total) {
-                return new int[]{index, total};
-            }
-        } catch (Throwable ignored) {
-        }
-        return null;
-    }
-
-    private void setPhaseAsync(final String phase) {        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                if (phaseView != null) phaseView.setText(phase);
-            }
-        });
+        scheduleUiUpdate();
     }
 
     private void beginBatchProgress(int index, int total) {
@@ -3010,18 +3403,11 @@ public class MainActivity extends Activity {
     }
 
     private void setProgressAsync(final int percent) {
-        final int p = Math.max(0, Math.min(100, percent));
-        runOnUiThread(new Runnable() {
-            @Override
-            public void run() {
-                int shown = p;
-                if (shown < lastProgress) shown = lastProgress;
-                if (shown > 100) shown = 100;
-                lastProgress = shown;
-                if (progressBar != null) progressBar.setProgress(shown);
-                if (progressText != null) progressText.setText(shown + "%");
-            }
-        });
+        int p = Math.max(0, Math.min(100, percent));
+        synchronized (uiLock) {
+            pendingProgress = p;
+        }
+        scheduleUiUpdate();
     }
 
     private void setStageProgressAsync(int localPercent) {
@@ -3036,66 +3422,33 @@ public class MainActivity extends Activity {
         return sw.toString();
     }
 
-    private synchronized void log(String line) {
-        String stamped = "[" + timeFormat.format(new Date()) + "] " + line;
-        logText.append(stamped).append('\n');
-        if (logText.length() > 500000) {
-            logText.delete(0, 250000);
-        }
-        appendLogFile(stamped + "\n");
-    }
-
-    /**
-     * Simpan log ke file agar tetap ada setelah aplikasi ditutup/crash.
-     * File dirotasi sederhana: bila melebihi batas, mulai dari kosong lagi.
-     */
-    private void appendLogFile(String text) {
-        if (logFile == null) {
+    private void log(String line) {
+        if (logStore == null) {
             return;
         }
-        try {
-            if (logStream == null) {
-                logStream = new FileOutputStream(logFile, true);
-            }
-            if (logFile.length() > MAX_LOG_FILE_BYTES) {
-                try {
-                    logStream.close();
-                } catch (Throwable ignored) {
-                }
-                logStream = null;
-                if (logFile.delete()) {
-                    logStream = new FileOutputStream(logFile, false);
-                }
-            }
-            if (logStream != null) {
-                logStream.write(text.getBytes("UTF-8"));
-                logStream.flush();
-            }
-        } catch (Throwable t) {
-            try {
-                if (logStream != null) {
-                    logStream.close();
-                }
-            } catch (Throwable ignored) {
-            }
-            logStream = null;
-        }
+        String stamped = "[" + timeFormat.get().format(new Date()) + "] " + line;
+        logStore.append(stamped);
     }
 
-    private synchronized void closeLogFile() {
-        try {
-            if (logStream != null) {
-                logStream.close();
-            }
-        } catch (Throwable ignored) {
+    private void closeLogFile() {
+        if (logStore != null) {
+            logStore.close();
         }
-        logStream = null;
     }
 
     private void logThrowable(String label, Throwable t) {
         StringWriter sw = new StringWriter();
         t.printStackTrace(new PrintWriter(sw));
         log(label + ":\n" + sw.toString());
+    }
+
+    private void startCacheCleanupAsync() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                cleanupStaleCache();
+            }
+        }, "cache-cleanup").start();
     }
 
     /**

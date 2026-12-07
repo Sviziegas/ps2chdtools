@@ -1,16 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.example.ps2chdtool"
-    android:versionCode="34"
-    android:versionName="1.34">
+    android:versionCode="52"
+    android:versionName="1.52">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
 
     <uses-feature android:name="android.hardware.usb.host" android:required="false" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
     <application
         android:label="PS2 CHD Tool"
+        android:icon="@mipmap/ic_launcher"
+        android:theme="@style/AppTheme"
         android:allowBackup="false">
 
         <activity
@@ -22,6 +27,22 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <service
+            android:name=".ConversionKeepAliveService"
+            android:exported="false" />
+
+        <provider
+            android:name=".LogShareProvider"
+            android:authorities="com.example.ps2chdtool.logs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <provider
+            android:name=".OutputShareProvider"
+            android:authorities="com.example.ps2chdtool.outputs"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

@@ -20,41 +20,83 @@ if [ ! -f "$AAPT2_JAR" ]; then
 fi
 
 rm -rf build
-mkdir -p build/classes build/dex build/apk
+mkdir -p build/classes build/dex build/apk build/gen
 
-# 1. Kompilasi Java -> .class
-# ecj wrapper Termux sudah pakai -7 dan -cp android.jar secara default
-ecj \
-  -d build/classes \
-  src/main/java/com/example/ps2chdtool/*.java
+# Versi dibaca dari manifest supaya hanya ada satu sumber kebenaran.
+VERSION_CODE="$(sed -n 's/.*android:versionCode="\([0-9][0-9]*\)".*/\1/p' AndroidManifest.xml | head -n 1)"
+VERSION_NAME="$(sed -n 's/.*android:versionName="\([^"]*\)".*/\1/p' AndroidManifest.xml | head -n 1)"
+echo "Versi: ${VERSION_NAME:-?} (kode ${VERSION_CODE:-?})"
 
-# 2. .class -> classes.dex
-dx --dex --output=build/classes.dex build/classes
+# 1. Kompilasi resource bila ada folder res/.
+#    R.java dihasilkan oleh aapt2 dan ikut dikompilasi bersama source Java.
+AAPT_RES_INPUT=()
+AAPT_JAVA_ARGS=()
+if [ -d res ] && [ -n "$(ls -A res 2>/dev/null)" ]; then
+  echo "Mengompilasi resource..."
+  aapt2 compile --dir res -o build/res.zip
+  AAPT_RES_INPUT+=(build/res.zip)
+  AAPT_JAVA_ARGS+=(--java build/gen)
+fi
 
-# 3. Manifest + resource + assets -> APK dasar
-# assets harus didaftarkan lewat -A supaya AssetManager bisa membukanya.
+# 2. Manifest + resource + assets -> APK dasar.
+#    Assets harus didaftarkan lewat -A supaya AssetManager bisa membukanya.
 AAPT_ASSETS=()
 if [ -d assets ] && [ -n "$(ls -A assets 2>/dev/null)" ]; then
   AAPT_ASSETS+=(-A assets)
+fi
+
+AAPT_VERSION_ARGS=()
+if [ -n "$VERSION_CODE" ]; then
+  AAPT_VERSION_ARGS+=(--version-code "$VERSION_CODE")
+fi
+if [ -n "$VERSION_NAME" ]; then
+  AAPT_VERSION_ARGS+=(--version-name "$VERSION_NAME")
 fi
 
 aapt2 link \
   -o build/app-unsigned.apk \
   -I "$AAPT2_JAR" \
   --manifest AndroidManifest.xml \
-  "${AAPT_ASSETS[@]}"
+  "${AAPT_VERSION_ARGS[@]}" \
+  "${AAPT_JAVA_ARGS[@]}" \
+  "${AAPT_ASSETS[@]}" \
+  "${AAPT_RES_INPUT[@]}"
 
-# 4. Masukkan classes.dex
+# 3. Kompilasi Java -> .class (termasuk R.java bila ada resource).
+JAVA_FILES=()
+while IFS= read -r f; do
+  JAVA_FILES+=("$f")
+done < <(find src/main/java build/gen -name '*.java' 2>/dev/null)
+
+# ecj wrapper Termux sudah pakai -7 dan -cp android.jar secara default
+ecj -d build/classes "${JAVA_FILES[@]}"
+
+# 4. .class -> classes.dex. Pakai d8 bila tersedia (lebih baru dari dx),
+#    dengan fallback dx agar build lama tetap jalan.
+if command -v d8 >/dev/null 2>&1; then
+  echo "Dexing dengan d8..."
+  CLASS_FILES=()
+  while IFS= read -r f; do
+    CLASS_FILES+=("$f")
+  done < <(find build/classes -name '*.class')
+  d8 --lib "$ANDROID_JAR" --min-api 24 --output build/dex "${CLASS_FILES[@]}"
+  cp build/dex/classes.dex build/classes.dex
+else
+  echo "d8 tidak ditemukan, memakai dx..."
+  dx --dex --output=build/classes.dex build/classes
+fi
+
+# 5. Masukkan classes.dex
 (cd build && zip -q app-unsigned.apk classes.dex)
 
-# 5. Masukkan native library (lib/<abi>/*.so), termasuk libchdman.so
+# 6. Masukkan native library (lib/<abi>/*.so), termasuk libchdman.so
 if [ -d lib ] && [ -n "$(ls -A lib 2>/dev/null)" ]; then
   zip -qr build/app-unsigned.apk lib
 fi
 
 echo "Unsigned APK: build/app-unsigned.apk"
 
-# 6. Pilih kunci signing.
+# 7. Pilih kunci signing.
 # - Release : set RELEASE_KEYSTORE (dan RELEASE_STOREPASS/RELEASE_KEYPASS).
 # - Debug   : fallback debug.keystore; JANGAN dipakai untuk distribusi.
 if [ -n "${RELEASE_KEYSTORE:-}" ]; then
@@ -98,14 +140,23 @@ if [ ! -f "$KEYSTORE" ]; then
     -dname "CN=Debug, OU=Dev, O=Dev, L=Dev, ST=Dev, C=ID" >/dev/null 2>&1
 fi
 
-# 7. Tanda tangani APK (v2 + v3 otomatis oleh apksigner).
+# 8. Sejajarkan APK bila zipalign tersedia, lalu tanda tangani (v2 + v3).
+APK_TO_SIGN=build/app-unsigned.apk
+if command -v zipalign >/dev/null 2>&1; then
+  echo "Menjalankan zipalign..."
+  zipalign -f 4 build/app-unsigned.apk build/app-aligned.apk
+  APK_TO_SIGN=build/app-aligned.apk
+else
+  echo "zipalign tidak ditemukan, melewati alignment."
+fi
+
 apksigner sign \
   --ks "$KEYSTORE" \
   --ks-key-alias "$KEYALIAS" \
   --ks-pass "pass:$STOREPASS" \
   --key-pass "pass:$KEYPASS" \
   --out "$OUT_APK" \
-  build/app-unsigned.apk
+  "$APK_TO_SIGN"
 
 apksigner verify --verbose "$OUT_APK"
 

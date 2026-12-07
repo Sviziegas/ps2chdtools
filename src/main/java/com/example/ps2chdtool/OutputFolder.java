@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import android.content.UriPermission;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 
@@ -14,6 +15,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Folder output SAF pilihan user. URI disimpan agar tetap dipakai antar sesi
@@ -373,7 +375,8 @@ public final class OutputFolder {
         // DocumentsContract.createDocument() menerima URI DOKUMEN INDUK, bukan tree URI mentah.
         // AOSP generated URI kadang bisa langsung, tapi externalstorage MIUI menolaknya.
         List<Uri> parents = parentCandidates(tree);
-        String[] mimes = new String[]{"application/octet-stream", null};
+        String detected = mimeFor(displayName);
+        String[] mimes = new String[]{detected, "application/octet-stream", null};
         StringBuilder errors = new StringBuilder();
 
         for (Uri parent : parents) {
@@ -393,6 +396,21 @@ public final class OutputFolder {
 
         throw new IOException("Gagal membuat dokumen '" + displayName + "'. Detail: "
                 + truncate(errors.toString(), 2000));
+    }
+
+    /** MIME berdasarkan ekstensi agar picker emulator/file manager mengenali file hasil. */
+    public static String mimeFor(String displayName) {
+        String lower = displayName == null ? "" : displayName.toLowerCase(Locale.US);
+        if (lower.endsWith(".iso")) {
+            return "application/x-iso9660-image";
+        }
+        if (lower.endsWith(".chd")) {
+            return "application/x-chd";
+        }
+        if (lower.endsWith(".cue")) {
+            return "application/x-cue";
+        }
+        return "application/octet-stream";
     }
 
     private static List<Uri> parentCandidates(Uri tree) {
@@ -488,5 +506,201 @@ public final class OutputFolder {
         } catch (Throwable t) {
             return String.valueOf(uri);
         }
+    }
+
+    /**
+     * Ubah URI hasil menjadi dokumen SAF externalstorage. Emulator seperti
+     * AetherSX2/NetherSX2 lebih kompatibel dengan URI ini daripada URI MediaStore
+     * atau content:// milik aplikasi.
+     */
+    public static Uri documentUriFor(Context context, Uri uri) {
+        if (uri == null) {
+            return null;
+        }
+        try {
+            String scheme = uri.getScheme();
+            if ("file".equals(scheme) && uri.getPath() != null) {
+                return documentUriForFile(new File(uri.getPath()));
+            }
+            if (!"content".equals(scheme)) {
+                return null;
+            }
+            String authority = uri.getAuthority();
+            if (OutputShareProvider.AUTHORITY.equals(authority)) {
+                String path = uri.getQueryParameter("path");
+                if (path != null && path.length() > 0) {
+                    return documentUriForFile(new File(path));
+                }
+            }
+            if ("com.android.externalstorage.documents".equals(authority)
+                    && DocumentsContract.isDocumentUri(context, uri)) {
+                String id = DocumentsContract.getDocumentId(uri);
+                return id == null ? null
+                        : DocumentsContract.buildDocumentUri(authority, id);
+            }
+            if ("media".equals(authority)) {
+                // MediaStore Downloads: relative_path + display_name -> dokumen SAF.
+                Cursor cursor = null;
+                try {
+                    cursor = context.getContentResolver().query(uri,
+                            new String[]{"relative_path", "_display_name", "volume_name"},
+                            null, null, null);
+                } catch (Throwable ignored) {
+                    cursor = context.getContentResolver().query(uri,
+                            new String[]{"relative_path", "_display_name"},
+                            null, null, null);
+                }
+                if (cursor != null) {
+                    try {
+                        if (cursor.moveToFirst()) {
+                            String relative = column(cursor, "relative_path");
+                            String display = column(cursor, "_display_name");
+                            String volume = column(cursor, "volume_name");
+                            if (display != null && display.length() > 0) {
+                                if (relative == null) {
+                                    relative = "";
+                                } else if (relative.length() > 0 && !relative.endsWith("/")) {
+                                    relative += "/";
+                                }
+                                String volumeId = (volume == null || volume.length() == 0
+                                        || "external_primary".equals(volume))
+                                        ? "primary" : volume;
+                                return DocumentsContract.buildDocumentUri(
+                                        "com.android.externalstorage.documents",
+                                        volumeId + ":" + relative + display);
+                            }
+                        }
+                    } finally {
+                        cursor.close();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Folder induk dari file hasil, dibuka lewat DocumentsUI. */
+    public static Uri folderUri(Context context, Uri uri) {
+        if (uri == null) {
+            return null;
+        }
+        try {
+            String scheme = uri.getScheme();
+            if ("content".equals(scheme) && DocumentsContract.isTreeUri(uri)) {
+                // Tree URI adalah folder pilihan user; buka root tree tersebut.
+                String treeId = DocumentsContract.getTreeDocumentId(uri);
+                return DocumentsContract.buildDocumentUriUsingTree(uri, treeId);
+            }
+            if ("file".equals(scheme) && uri.getPath() != null) {
+                return folderDocumentUri(new File(uri.getPath()).getParentFile());
+            }
+            if (OutputShareProvider.AUTHORITY.equals(uri.getAuthority())) {
+                String path = uri.getQueryParameter("path");
+                if (path != null && path.length() > 0) {
+                    return folderDocumentUri(new File(path).getParentFile());
+                }
+            }
+            if ("content".equals(scheme)
+                    && "com.android.externalstorage.documents".equals(uri.getAuthority())) {
+                if (DocumentsContract.isTreeUri(uri)) {
+                    String treeId = DocumentsContract.getTreeDocumentId(uri);
+                    String targetId = treeId;
+                    try {
+                        String docId = DocumentsContract.getDocumentId(uri);
+                        if (docId != null && docId.startsWith(treeId + "/")) {
+                            String rel = docId.substring(treeId.length() + 1);
+                            int slash = rel.lastIndexOf('/');
+                            if (slash >= 0) {
+                                targetId = treeId + "/" + rel.substring(0, slash);
+                            }
+                        }
+                    } catch (Throwable ignored) {
+                    }
+                    return DocumentsContract.buildDocumentUriUsingTree(uri, targetId);
+                }
+                if (DocumentsContract.isDocumentUri(context, uri)) {
+                    String docId = DocumentsContract.getDocumentId(uri);
+                    int slash = docId == null ? -1 : docId.lastIndexOf('/');
+                    if (slash > 0) {
+                        return DocumentsContract.buildDocumentUri(uri.getAuthority(),
+                                docId.substring(0, slash));
+                    }
+                }
+            }
+            Uri document = documentUriFor(context, uri);
+            if (document != null) {
+                String docId = DocumentsContract.getDocumentId(document);
+                int slash = docId == null ? -1 : docId.lastIndexOf('/');
+                if (slash > 0) {
+                    return DocumentsContract.buildDocumentUri(document.getAuthority(),
+                            docId.substring(0, slash));
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    /** Folder default di storage utama, mis. "Download/PS2CHD". */
+    public static Uri folderUriForRelative(String relative) {
+        if (relative == null || relative.trim().length() == 0) {
+            return null;
+        }
+        try {
+            File base = Environment.getExternalStorageDirectory();
+            if (base == null) {
+                return null;
+            }
+            return folderDocumentUri(new File(base, relative));
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String column(Cursor cursor, String name) {
+        int index = cursor.getColumnIndex(name);
+        return index < 0 ? null : cursor.getString(index);
+    }
+
+    private static Uri documentUriForFile(File file) {
+        String id = externalDocumentId(file == null ? null : file.getAbsolutePath());
+        return id == null ? null
+                : DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents", id);
+    }
+
+    private static Uri folderDocumentUri(File dir) {
+        String id = externalDocumentId(dir == null ? null : dir.getAbsolutePath());
+        return id == null ? null
+                : DocumentsContract.buildDocumentUri(
+                "com.android.externalstorage.documents", id);
+    }
+
+    private static String externalDocumentId(String path) {
+        if (path == null) {
+            return null;
+        }
+        try {
+            String canonical = new File(path).getCanonicalPath();
+            File primary = Environment.getExternalStorageDirectory();
+            String primaryPath = primary == null ? null : primary.getCanonicalPath();
+            if (primaryPath != null && (canonical.equals(primaryPath)
+                    || canonical.startsWith(primaryPath + "/"))) {
+                String rel = canonical.substring(primaryPath.length());
+                while (rel.startsWith("/")) {
+                    rel = rel.substring(1);
+                }
+                return "primary:" + rel;
+            }
+            if (canonical.startsWith("/storage/")) {
+                String[] parts = canonical.split("/", 4);
+                if (parts.length == 4 && parts[2].length() > 0 && parts[3].length() > 0) {
+                    return parts[2] + ":" + parts[3];
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 }

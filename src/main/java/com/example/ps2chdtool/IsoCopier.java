@@ -4,6 +4,7 @@ import android.content.ContentValues;
 import android.content.Context;
 import android.net.Uri;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -203,10 +204,11 @@ public final class IsoCopier {
             parts.add(dest);
         }
 
-        InputStream in = context.getContentResolver().openInputStream(source);
-        if (in == null) {
+        InputStream rawIn = context.getContentResolver().openInputStream(source);
+        if (rawIn == null) {
             throw new IOException("Gagal membuka ISO: " + source);
         }
+        BufferedInputStream in = new BufferedInputStream(rawIn, 1024 * 1024);
         long remaining = total;
         long copiedTotal = 0;
         long started = System.currentTimeMillis();
@@ -244,7 +246,7 @@ public final class IsoCopier {
                     }
                     out.flush();
                 } finally {
-                    out.close();
+                    try { out.close(); } catch (Throwable ignored) {}
                 }
                 clearPending(context, dest);
                 logger.log("Part " + i + "/" + (chunkCount - 1) + " selesai: "
@@ -462,20 +464,24 @@ public final class IsoCopier {
         }
         for (int attempt = 0; attempt < 5; attempt++) {
             String candidate = attempt == 0 ? displayName : stem + "_" + attempt + ext;
-            ContentValues values = new ContentValues();
-            values.put("_display_name", candidate);
-            values.put("mime_type", "application/octet-stream");
-            values.put("relative_path", storePath);
-            values.put("is_pending", 1);
-            try {
-                Uri uri = context.getContentResolver().insert(collection, values);
-                if (uri == null) {
-                    throw new IOException("MediaStore insert mengembalikan URI kosong");
+            String[] mimes = new String[]{OutputFolder.mimeFor(candidate),
+                    "application/octet-stream"};
+            for (String mime : mimes) {
+                ContentValues values = new ContentValues();
+                values.put("_display_name", candidate);
+                values.put("mime_type", mime);
+                values.put("relative_path", storePath);
+                values.put("is_pending", 1);
+                try {
+                    Uri uri = context.getContentResolver().insert(collection, values);
+                    if (uri == null) {
+                        throw new IOException("MediaStore insert mengembalikan URI kosong");
+                    }
+                    logger.log("File OPL dibuat (MediaStore): " + storePath + "/" + candidate);
+                    return uri;
+                } catch (Throwable t) {
+                    lastError = t;
                 }
-                logger.log("File OPL dibuat (MediaStore): " + storePath + "/" + candidate);
-                return uri;
-            } catch (Throwable t) {
-                lastError = t;
             }
         }
         throw new IOException("Gagal membuat file via MediaStore di " + storePath, lastError);
@@ -484,37 +490,40 @@ public final class IsoCopier {
     private static void copyStream(Context context, Uri source, Uri dest, long total,
                                    ChdConverter.CancelToken token, Logger logger)
             throws IOException {
-        InputStream in = context.getContentResolver().openInputStream(source);
-        if (in == null) {
+        InputStream rawIn = context.getContentResolver().openInputStream(source);
+        if (rawIn == null) {
             throw new IOException("Gagal membuka ISO: " + source);
         }
         java.io.OutputStream rawOut = context.getContentResolver().openOutputStream(dest, "w");
         if (rawOut == null) {
-            in.close();
+            try { rawIn.close(); } catch (Throwable ignored) {}
             throw new IOException("Gagal membuka output: " + dest);
         }
+        BufferedInputStream in = new BufferedInputStream(rawIn, 1024 * 1024);
         BufferedOutputStream out = new BufferedOutputStream(rawOut, 1024 * 1024);
         long copied = 0;
-        long started = System.currentTimeMillis();
-        long nextReport = Transfer.interval(total);
         try {
-            byte[] buf = new byte[1024 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (token != null && token.isCancelled()) {
-                    throw new ChdConverter.CancelledException("Salin OPL dibatalkan oleh user.");
-                }
-                out.write(buf, 0, n);
-                copied += n;
-                if (copied >= nextReport) {
-                    logger.log(Transfer.report("Copy ISO: ", copied, total, started));
-                    nextReport = copied + Transfer.interval(total);
-                }
-            }
-            out.flush();
+            final ChdConverter.CancelToken t = token;
+            final Logger l = logger;
+            StreamCopy.Result r = StreamCopy.copy(in, out, new byte[1024 * 1024], total,
+                    "Copy ISO: ",
+                    new StreamCopy.Logger() {
+                        @Override
+                        public void log(String message) {
+                            l.log(message);
+                        }
+                    },
+                    new StreamCopy.Cancel() {
+                        @Override
+                        public boolean isCancelled() {
+                            return t != null && t.isCancelled();
+                        }
+                    },
+                    "Salin OPL dibatalkan oleh user.");
+            copied = r.copied;
         } finally {
-            out.close();
-            in.close();
+            try { out.close(); } catch (Throwable ignored) {}
+            try { in.close(); } catch (Throwable ignored) {}
         }
 
         if (copied == 0) {

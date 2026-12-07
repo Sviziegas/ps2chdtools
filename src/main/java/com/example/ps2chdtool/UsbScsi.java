@@ -22,7 +22,9 @@ public class UsbScsi {
     // Setelah beberapa transfer sukses ukuran naik otomatis sampai 64 KiB;
     // kalau device menolak, ukuran diturunkan dan tidak dicoba lagi.
     private static final int MIN_BULK_CHUNK = 4096;
-    private static final int MAX_BULK_CHUNK = 64 * 1024;
+    // Banyak flashdisk modern mendukung transfer >64 KiB. Ukuran naik
+    // bertahap dan otomatis diturunkan bila device menolak.
+    private static final int MAX_BULK_CHUNK = 256 * 1024;
     private static final int CBW_SIGNATURE = 0x43425355; // "USBC"
     private static final int CSW_SIGNATURE = 0x53425355; // "USBS"
 
@@ -231,15 +233,6 @@ public class UsbScsi {
             public long blockSize() { return UsbScsi.this.blockSize(); }
             public long blockCount() { return UsbScsi.this.blockCount(); }
         };
-    }
-
-    /**
-     * TODO: implementasi formatter FAT32/exFAT/NTFS akan ditaruh di sini.
-     * Sekadar placeholder supaya UI bisa memanggilnya nanti.
-     */
-    public void format(String filesystem) {
-        throw new UnsupportedOperationException(
-                "Formatter " + filesystem + " belum diimplementasikan");
     }
 
     public String describe() {

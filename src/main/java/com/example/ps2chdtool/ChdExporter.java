@@ -47,26 +47,28 @@ public final class ChdExporter {
         BufferedInputStream in = new BufferedInputStream(rawIn, 1024 * 1024);
         BufferedOutputStream out = new BufferedOutputStream(rawOut, 1024 * 1024);
         long copied = 0;
-        long started = System.currentTimeMillis();
-        long nextReport = Transfer.interval(total);
         try {
-            byte[] buf = new byte[1024 * 1024];
-            int n;
-            while ((n = in.read(buf)) != -1) {
-                if (token != null && token.isCancelled()) {
-                    throw new ChdConverter.CancelledException("Konversi dibatalkan oleh user.");
-                }
-                out.write(buf, 0, n);
-                copied += n;
-                if (copied >= nextReport) {
-                    logger.log(Transfer.report("Salin CHD: ", copied, total, started));
-                    nextReport = copied + Transfer.interval(total);
-                }
-            }
-            out.flush();
+            final ChdConverter.CancelToken t = token;
+            final Logger l = logger;
+            StreamCopy.Result r = StreamCopy.copy(in, out, new byte[1024 * 1024], total,
+                    "Salin CHD: ",
+                    new StreamCopy.Logger() {
+                        @Override
+                        public void log(String message) {
+                            l.log(message);
+                        }
+                    },
+                    new StreamCopy.Cancel() {
+                        @Override
+                        public boolean isCancelled() {
+                            return t != null && t.isCancelled();
+                        }
+                    },
+                    "Konversi dibatalkan oleh user.");
+            copied = r.copied;
         } finally {
-            out.close();
-            in.close();
+            try { out.close(); } catch (Throwable ignored) {}
+            try { in.close(); } catch (Throwable ignored) {}
         }
 
         if (copied != total) {

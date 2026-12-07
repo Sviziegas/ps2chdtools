@@ -506,13 +506,14 @@ public final class ChdExtractor {
                                         ChdConverter.CancelToken token)
             throws Exception {
         FdPath in = null;
+        File outFile = null;
         try {
             in = FdPath.openRead(context, chdUri);
             if (!in.isSeekable()) {
                 throw new IOException("File descriptor CHD tidak mendukung seek");
             }
 
-            File outFile = tryResolveDirectOutputFile(context, outputTree, mediaRelativePath, base + ".iso", logger);
+            outFile = tryResolveDirectOutputFile(context, outputTree, mediaRelativePath, base + ".iso", logger);
             if (outFile == null) {
                 logger.log("Output tidak punya path filesystem nyata (target MediaStore/SAF).");
                 Uri streamed = extractDvdToFd(context, binary, in, outputTree,
@@ -536,12 +537,15 @@ public final class ChdExtractor {
             logger.log("SELESAI EKSTRAK: " + outFile.getName() + " (langsung, "
                     + (outFile.length() / (1024L * 1024L)) + " MiB)");
             if (outputTree == null && mediaRelativePath != null) {
-                return scanToMediaStore(context, outFile, mediaRelativePath, "application/octet-stream", logger);
+                return scanToMediaStore(context, outFile, mediaRelativePath,
+                        OutputFolder.mimeFor(outFile.getName()), logger);
             }
             return Uri.fromFile(outFile);
         } catch (ChdConverter.CancelledException e) {
+            deleteQuietly(outFile);
             throw e;
         } catch (Throwable t) {
+            deleteQuietly(outFile);
             logger.log("Ekstrak langsung (path) gagal: " + t);
             return null;
         } finally {
@@ -562,12 +566,13 @@ public final class ChdExtractor {
             throws Exception {
         FdPath in = null;
         File cue = null;
+        File outFile = null;
         try {
             in = FdPath.openRead(context, chdUri);
             if (!in.isSeekable()) {
                 throw new IOException("File descriptor CHD tidak mendukung seek");
             }
-            File outFile = tryResolveDirectOutputFile(context, outputTree, mediaRelativePath, base + ".iso", logger);
+            outFile = tryResolveDirectOutputFile(context, outputTree, mediaRelativePath, base + ".iso", logger);
             if (outFile == null) {
                 logger.log("Output tidak punya path filesystem nyata (target MediaStore/SAF).");
                 Uri streamed = extractCdIsoToFd(context, binary, in, outputTree,
@@ -591,12 +596,15 @@ public final class ChdExtractor {
             logger.log("SELESAI EKSTRAK: " + outFile.getName() + " (langsung, "
                     + (outFile.length() / (1024L * 1024L)) + " MiB, CD MODE1/2048)");
             if (outputTree == null && mediaRelativePath != null) {
-                return scanToMediaStore(context, outFile, mediaRelativePath, "application/octet-stream", logger);
+                return scanToMediaStore(context, outFile, mediaRelativePath,
+                        OutputFolder.mimeFor(outFile.getName()), logger);
             }
             return Uri.fromFile(outFile);
         } catch (ChdConverter.CancelledException e) {
+            deleteQuietly(outFile);
             throw e;
         } catch (Throwable t) {
+            deleteQuietly(outFile);
             logger.log("Ekstrak CD ISO langsung gagal: " + t);
             return null;
         } finally {
@@ -642,8 +650,10 @@ public final class ChdExtractor {
                     }
                     logger.log("SELESAI EKSTRAK: " + outBinFile.getName() + " + " + outCueFile.getName() + " (langsung)");
                     if (outputTree == null && mediaRelativePath != null) {
-                        scanToMediaStore(context, outCueFile, mediaRelativePath, "text/plain", logger);
-                        return scanToMediaStore(context, outBinFile, mediaRelativePath, "application/octet-stream", logger);
+                        scanToMediaStore(context, outCueFile, mediaRelativePath,
+                                OutputFolder.mimeFor(outCueFile.getName()), logger);
+                        return scanToMediaStore(context, outBinFile, mediaRelativePath,
+                                OutputFolder.mimeFor(outBinFile.getName()), logger);
                     }
                     return Uri.fromFile(outBinFile);
                 } catch (ChdConverter.CancelledException e) {
@@ -1029,6 +1039,7 @@ public final class ChdExtractor {
         BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream()));
         String line;
+        ProcessLogThrottle throttle = new ProcessLogThrottle();
         try {
             while ((line = reader.readLine()) != null) {
                 if (token != null && token.isCancelled()) {
@@ -1037,7 +1048,8 @@ public final class ChdExtractor {
                             "Ekstrak CHD dibatalkan oleh user.");
                 }
                 String cleaned = line.replace('\r', ' ').trim();
-                if (cleaned.length() > 0) {
+                if (cleaned.length() > 0 && throttle.shouldLog(cleaned,
+                        System.currentTimeMillis())) {
                     logger.log("extract> " + cleaned);
                 }
             }
@@ -1250,6 +1262,7 @@ public final class ChdExtractor {
         BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream()));
         String line;
+        ProcessLogThrottle throttle = new ProcessLogThrottle();
         try {
             while ((line = reader.readLine()) != null) {
                 if (token != null && token.isCancelled()) {
@@ -1258,7 +1271,8 @@ public final class ChdExtractor {
                             "Ekstrak CHD dibatalkan oleh user.");
                 }
                 String cleaned = line.replace('\r', ' ').trim();
-                if (cleaned.length() > 0) {
+                if (cleaned.length() > 0 && throttle.shouldLog(cleaned,
+                        System.currentTimeMillis())) {
                     logger.log("extract> " + cleaned);
                 }
             }
